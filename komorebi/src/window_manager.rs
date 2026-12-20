@@ -1066,39 +1066,24 @@ impl WindowManager {
             .get_mut(target_workspace_idx)
             .ok_or_eyre("there is no workspace at this index")?
             .containers()
-            .get(origin_container_idx)
+            .get(target_container_idx)
             .is_some();
 
         if origin_container_is_valid && target_container_is_valid {
-            let origin_container = self
-                .monitors_mut()
-                .get_mut(origin_monitor_idx)
-                .ok_or_eyre("there is no monitor at this index")?
-                .workspaces_mut()
-                .get_mut(origin_workspace_idx)
-                .ok_or_eyre("there is no workspace at this index")?
-                .remove_container(origin_container_idx)
-                .ok_or_eyre("there is no container at this index")?;
+            if origin_monitor_idx == target_monitor_idx
+                && origin_workspace_idx == target_workspace_idx
+            {
+                self.monitors_mut()
+                    .get_mut(origin_monitor_idx)
+                    .ok_or_eyre("there is no monitor at this index")?
+                    .workspaces_mut()
+                    .get_mut(origin_workspace_idx)
+                    .ok_or_eyre("there is no workspace at this index")?
+                    .swap_containers(origin_container_idx, target_container_idx);
+                return Ok(());
+            }
 
-            let target_container = self
-                .monitors_mut()
-                .get_mut(target_monitor_idx)
-                .ok_or_eyre("there is no monitor at this index")?
-                .workspaces_mut()
-                .get_mut(target_workspace_idx)
-                .ok_or_eyre("there is no workspace at this index")?
-                .remove_container(target_container_idx);
-
-            self.monitors_mut()
-                .get_mut(target_monitor_idx)
-                .ok_or_eyre("there is no monitor at this index")?
-                .workspaces_mut()
-                .get_mut(target_workspace_idx)
-                .ok_or_eyre("there is no workspace at this index")?
-                .containers_mut()
-                .insert(target_container_idx, origin_container);
-
-            if let Some(target_container) = target_container {
+            let mut origin_container = std::mem::take(
                 self.monitors_mut()
                     .get_mut(origin_monitor_idx)
                     .ok_or_eyre("there is no monitor at this index")?
@@ -1106,8 +1091,46 @@ impl WindowManager {
                     .get_mut(origin_workspace_idx)
                     .ok_or_eyre("there is no workspace at this index")?
                     .containers_mut()
-                    .insert(origin_container_idx, target_container);
-            }
+                    .get_mut(origin_container_idx)
+                    .ok_or_eyre("there is no container at this index")?,
+            );
+
+            let mut target_container = std::mem::take(
+                self.monitors_mut()
+                    .get_mut(target_monitor_idx)
+                    .ok_or_eyre("there is no monitor at this index")?
+                    .workspaces_mut()
+                    .get_mut(target_workspace_idx)
+                    .ok_or_eyre("there is no workspace at this index")?
+                    .containers_mut()
+                    .get_mut(target_container_idx)
+                    .ok_or_eyre("there is no container at this index")?,
+            );
+
+            // Preserve locked status per position (matching swap_respecting_locks semantics)
+            std::mem::swap(&mut origin_container.locked, &mut target_container.locked);
+
+            *self
+                .monitors_mut()
+                .get_mut(target_monitor_idx)
+                .ok_or_eyre("there is no monitor at this index")?
+                .workspaces_mut()
+                .get_mut(target_workspace_idx)
+                .ok_or_eyre("there is no workspace at this index")?
+                .containers_mut()
+                .get_mut(target_container_idx)
+                .ok_or_eyre("there is no container at this index")? = origin_container;
+
+            *self
+                .monitors_mut()
+                .get_mut(origin_monitor_idx)
+                .ok_or_eyre("there is no monitor at this index")?
+                .workspaces_mut()
+                .get_mut(origin_workspace_idx)
+                .ok_or_eyre("there is no workspace at this index")?
+                .containers_mut()
+                .get_mut(origin_container_idx)
+                .ok_or_eyre("there is no container at this index")? = target_container;
         }
 
         Ok(())
@@ -2599,7 +2622,7 @@ impl WindowManager {
         direction: CycleDirection,
     ) -> eyre::Result<()> {
         let mouse_follows_focus = self.mouse_follows_focus;
-        let focused_workspace = self.focused_workspace()?;
+        let focused_workspace = self.focused_workspace_mut()?;
 
         let mut target_idx = None;
         let len = focused_workspace.floating_windows().len();
@@ -2620,7 +2643,7 @@ impl WindowManager {
                             if idx == len - 1 {
                                 target_idx = Some(0)
                             } else {
-                                target_idx = Some(idx - 1)
+                                target_idx = Some(idx + 1)
                             }
                         }
                     }
@@ -2632,10 +2655,11 @@ impl WindowManager {
             }
         }
 
-        if let Some(idx) = target_idx
-            && let Some(window) = focused_workspace.floating_windows().get(idx)
-        {
-            window.focus(mouse_follows_focus)?;
+        if let Some(idx) = target_idx {
+            focused_workspace.floating_windows.focus(idx);
+            if let Some(window) = focused_workspace.floating_windows().get(idx) {
+                window.focus(mouse_follows_focus)?;
+            }
         }
 
         Ok(())
@@ -2981,8 +3005,20 @@ impl WindowManager {
         self.handle_unmanaged_window_behaviour()?;
 
         let workspace = self.focused_workspace_mut()?;
-        let focused_container_idx = workspace.focused_container_idx();
 
+        if workspace.monocle_container.is_some() || workspace.maximized_window.is_some() {
+            tracing::debug!(
+                "ignoring promote-swap command while monocle or maximized window is active"
+            );
+            return Ok(());
+        }
+
+        if matches!(workspace.layout, Layout::Default(DefaultLayout::Grid)) {
+            tracing::debug!("ignoring promote-swap command for grid layout");
+            return Ok(());
+        }
+
+        let focused_container_idx = workspace.focused_container_idx();
         let primary_idx = match &workspace.layout {
             Layout::Default(_) => 0,
             Layout::Custom(layout) => layout.first_container_idx(
@@ -2992,15 +3028,29 @@ impl WindowManager {
             ),
         };
 
-        if matches!(workspace.layout, Layout::Default(DefaultLayout::Grid)) {
-            tracing::debug!("ignoring promote-swap command for grid layout");
+        let len = workspace.containers().len();
+        if len < 2 || focused_container_idx >= len || primary_idx >= len {
+            if let Some(swap_idx) = workspace.promotion_swap_container_idx
+                && swap_idx >= len
+            {
+                workspace.promotion_swap_container_idx = None;
+            }
             return Ok(());
         }
 
         let primary_tile_is_focused = focused_container_idx == primary_idx;
 
-        if primary_tile_is_focused && let Some(swap_idx) = workspace.promotion_swap_container_idx {
-            workspace.swap_containers(focused_container_idx, swap_idx);
+        if primary_tile_is_focused {
+            if let Some(swap_idx) = workspace.promotion_swap_container_idx {
+                if swap_idx < len && swap_idx != focused_container_idx {
+                    workspace.swap_containers(focused_container_idx, swap_idx);
+                } else {
+                    workspace.promotion_swap_container_idx = None;
+                    return Ok(());
+                }
+            } else {
+                return Ok(());
+            }
         } else {
             workspace.promotion_swap_container_idx = Some(focused_container_idx);
             workspace.swap_containers(focused_container_idx, primary_idx);
@@ -6269,5 +6319,141 @@ mod tests {
         // the same edge from the tile above
         let dragged_down = dragged_dimensions(1, OperationDirection::Down, Sizing::Increase);
         assert!(dragged_down[1].is_some(), "{dragged_down:?}");
+    }
+
+    fn make_test_monitor(id: isize) -> Monitor {
+        let area = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        monitor::new(
+            id,
+            area,
+            area,
+            format!("TestMonitor{id}"),
+            format!("TestDevice{id}"),
+            format!("TestDeviceID{id}"),
+            Some(format!("TestMonitorID{id}")),
+        )
+    }
+
+    fn make_container_with_hwnd(hwnd: isize) -> Container {
+        let mut c = Container::default();
+        c.windows_mut().push_back(Window::from(hwnd));
+        c
+    }
+
+    #[test]
+    fn test_ext06_focus_floating_cycle_next_from_index_zero_does_not_underflow() {
+        let (mut wm, _ctx) = setup_window_manager();
+        let mut m = make_test_monitor(0);
+        let fg_hwnd = WindowsApi::foreground_window().unwrap_or(0);
+        {
+            let ws = m.focused_workspace_mut().unwrap();
+            ws.floating_windows_mut().push_back(Window::from(fg_hwnd));
+            ws.floating_windows_mut()
+                .push_back(Window::from(fg_hwnd.wrapping_add(1)));
+            ws.floating_windows.focus(0);
+        }
+        wm.monitors_mut().push_back(m);
+
+        // Must not underflow (0usize - 1) and must advance focus to index 1
+        let _ = wm.focus_floating_window_in_cycle_direction(CycleDirection::Next);
+        assert_eq!(wm.focused_workspace().unwrap().focused_floating_window_idx(), 1);
+    }
+
+    #[test]
+    fn test_ext07_promote_container_swap_empty_and_stale_idx_no_panic() {
+        let (mut wm, _ctx) = setup_window_manager();
+        let m = make_test_monitor(0);
+        wm.monitors_mut().push_back(m);
+
+        // Empty workspace must not panic
+        wm.promote_container_swap().unwrap();
+
+        // Add 2 containers, focus idx 1, promote swap -> promo_idx = Some(1), focus = 0
+        {
+            let ws = wm.focused_workspace_mut().unwrap();
+            ws.add_container_to_back(make_container_with_hwnd(10));
+            ws.add_container_to_back(make_container_with_hwnd(20));
+            ws.focus_container(1);
+        }
+        // Ignore Win32 focus error on dummy HWND; verify state transition & no panic
+        let _ = wm.promote_container_swap();
+        assert_eq!(
+            wm.focused_workspace().unwrap().promotion_swap_container_idx,
+            Some(1)
+        );
+        assert_eq!(wm.focused_workspace().unwrap().focused_container_idx(), 0);
+
+        // Remove container 1 -> promotion_swap_container_idx must not remain OOB
+        wm.focused_workspace_mut().unwrap().remove_container_by_idx(1);
+        assert_eq!(
+            wm.focused_workspace().unwrap().promotion_swap_container_idx,
+            None
+        );
+        // Calling promote_container_swap again must not panic
+        wm.promote_container_swap().unwrap();
+        let ws = wm.focused_workspace().unwrap();
+        assert!(
+            ws.promotion_swap_container_idx
+                .is_none_or(|idx| idx < ws.containers().len())
+        );
+
+        // Also verify stale promo_idx forced manually is cleared without panicking
+        wm.focused_workspace_mut()
+            .unwrap()
+            .add_container_to_back(make_container_with_hwnd(30));
+        wm.focused_workspace_mut().unwrap().promotion_swap_container_idx = Some(99);
+        wm.focused_workspace_mut().unwrap().focus_container(0);
+        wm.promote_container_swap().unwrap();
+        assert_eq!(
+            wm.focused_workspace().unwrap().promotion_swap_container_idx,
+            None
+        );
+    }
+
+    #[test]
+    fn test_ext07_swap_containers_validates_target_and_keeps_resize_dimensions_synced() {
+        let (mut wm, _ctx) = setup_window_manager();
+        let mut m0 = make_test_monitor(0);
+        let mut m1 = make_test_monitor(1);
+
+        {
+            let ws0 = m0.focused_workspace_mut().unwrap();
+            ws0.add_container_to_back(make_container_with_hwnd(100));
+            ws0.add_container_to_back(make_container_with_hwnd(101));
+            ws0.resize_dimensions = vec![None; 2];
+        }
+        {
+            let ws1 = m1.focused_workspace_mut().unwrap();
+            ws1.add_container_to_back(make_container_with_hwnd(200));
+            ws1.resize_dimensions = vec![None; 1];
+        }
+        wm.monitors_mut().push_back(m0);
+        wm.monitors_mut().push_back(m1);
+
+        // OOB target_container_idx = 2 when target only has 1 container must not panic
+        wm.swap_containers((0, 0, 0), (1, 0, 2)).unwrap();
+        assert_eq!(wm.monitors()[0].workspaces()[0].containers().len(), 2);
+        assert_eq!(wm.monitors()[1].workspaces()[0].containers().len(), 1);
+
+        // OOB target_container_idx = 1 must NOT turn swap into a move
+        wm.swap_containers((0, 0, 0), (1, 0, 1)).unwrap();
+        assert_eq!(wm.monitors()[0].workspaces()[0].containers().len(), 2);
+        assert_eq!(wm.monitors()[1].workspaces()[0].containers().len(), 1);
+
+        // Valid cross-monitor swap preserves container counts, resize_dimensions len, and swaps hwnds
+        wm.swap_containers((0, 0, 0), (1, 0, 0)).unwrap();
+        let ws0 = &wm.monitors()[0].workspaces()[0];
+        let ws1 = &wm.monitors()[1].workspaces()[0];
+        assert_eq!(ws0.containers().len(), 2);
+        assert_eq!(ws1.containers().len(), 1);
+        assert_eq!(ws0.resize_dimensions.len(), 2);
+        assert_eq!(ws1.resize_dimensions.len(), 1);
+        assert_eq!(ws0.containers()[0].focused_window().unwrap().hwnd, 200);
+        assert_eq!(ws1.containers()[0].focused_window().unwrap().hwnd, 100);
     }
 }

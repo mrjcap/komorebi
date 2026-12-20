@@ -82,6 +82,9 @@ impl<T: Lockable> LockableSequence<T> for VecDeque<T> {
     /// Swaps the elements at indices `i` and `j`, along with their `locked` status, ensuring
     /// the lock state remains associated with the position rather than the element itself.
     fn swap_respecting_locks(&mut self, i: usize, j: usize) {
+        if i >= self.len() || j >= self.len() || i == j {
+            return;
+        }
         self.swap(i, j);
         let locked_i = self[i].locked();
         let locked_j = self[j].locked();

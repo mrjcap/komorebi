@@ -1138,6 +1138,18 @@ impl Workspace {
             self.resize_dimensions.remove(idx);
         }
 
+        if let Some(promo_idx) = self.promotion_swap_container_idx {
+            let new_len = self.containers().len();
+            if promo_idx == idx {
+                self.promotion_swap_container_idx = None;
+            } else if promo_idx > idx {
+                let adjusted = promo_idx - 1;
+                self.promotion_swap_container_idx = (adjusted < new_len).then_some(adjusted);
+            } else if promo_idx >= new_len {
+                self.promotion_swap_container_idx = None;
+            }
+        }
+
         container
     }
 
@@ -1971,6 +1983,10 @@ impl Workspace {
     }
 
     pub fn swap_containers(&mut self, i: usize, j: usize) {
+        let len = self.containers().len();
+        if i >= len || j >= len {
+            return;
+        }
         self.containers.elements_mut().swap_respecting_locks(i, j);
         self.focus_container(j);
     }
