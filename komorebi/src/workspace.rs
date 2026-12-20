@@ -1197,10 +1197,11 @@ impl Workspace {
             if container.windows().is_empty() {
                 self.monocle_container = None;
                 self.monocle_container_restore_idx = None;
-            }
-
-            for c in self.containers() {
-                c.restore();
+                for c in self.containers() {
+                    c.restore();
+                }
+            } else {
+                container.load_focused_window();
             }
 
             return Ok(());
@@ -3344,5 +3345,48 @@ mod tests {
         assert!(ws.new_monocle_container().is_err());
         assert!(ws.monocle_container.is_none());
         assert!(ws.containers()[1].is_preselect());
+    }
+
+    #[test]
+    fn test_ext04_remove_window_from_stacked_monocle_keeps_background_hidden_and_loads_survivor() {
+        let mut ws = Workspace::default();
+        let mut bg = Container::default();
+        bg.windows_mut().push_back(Window::from(8001));
+        ws.add_container_to_back(bg);
+
+        let mut monocle = Container::default();
+        monocle.windows_mut().push_back(Window::from(8002));
+        monocle.windows_mut().push_back(Window::from(8003));
+        monocle.focus_window(1);
+        ws.monocle_container = Some(monocle);
+
+        {
+            let mut hidden = crate::HIDDEN_HWNDS.lock();
+            for h in [8001, 8002] {
+                if !hidden.contains(&h) {
+                    hidden.push(h);
+                }
+            }
+        }
+
+        ws.remove_window(8003).unwrap();
+
+        let (bg_still_hidden, survivor_still_hidden) = {
+            let mut hidden = crate::HIDDEN_HWNDS.lock();
+            let bg_h = hidden.contains(&8001);
+            let surv_h = hidden.contains(&8002);
+            hidden.retain(|&h| h != 8001 && h != 8002 && h != 8003);
+            (bg_h, surv_h)
+        };
+
+        assert!(ws.monocle_container.is_some());
+        assert!(
+            bg_still_hidden,
+            "background tiled container was restored while monocle still has surviving windows"
+        );
+        assert!(
+            !survivor_still_hidden,
+            "surviving stacked window in monocle was not shown via load_focused_window()"
+        );
     }
 }

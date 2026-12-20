@@ -2861,6 +2861,11 @@ impl WindowManager {
 
         let workspace = self.focused_workspace_mut()?;
 
+        if workspace.monocle_container.is_some() {
+            tracing::warn!("ignoring stack-all command while workspace has a monocle container");
+            return Ok(());
+        }
+
         let mut focused_hwnd = None;
         if let Some(container) = workspace.focused_container()
             && let Some(window) = container.focused_window()
@@ -2877,9 +2882,14 @@ impl WindowManager {
                     hwnds
                 });
 
+        if workspace_hwnds.is_empty() {
+            return Ok(());
+        }
+
         let mut container = Container::default();
         *container.windows_mut() = workspace_hwnds;
         *workspace.containers_mut() = VecDeque::from([container]);
+        workspace.resize_dimensions = vec![None];
         workspace.focus_container(0);
 
         if let Some(hwnd) = focused_hwnd
@@ -6577,5 +6587,28 @@ mod tests {
             !still_hidden,
             "origin monitor's newly focused workspace remained hidden after move_workspace_to_monitor"
         );
+    }
+
+    #[test]
+    fn test_ext04_stack_all_guards_monocle_and_empty_workspace() {
+        let (mut wm, _ctx) = setup_window_manager();
+        let m = make_test_monitor(0);
+        wm.monitors_mut().push_back(m);
+
+        // Empty workspace: stack_all must not push an empty Container::default()
+        wm.stack_all().unwrap();
+        assert!(wm.focused_workspace().unwrap().containers().is_empty());
+
+        // Monocle active: stack_all must be a no-op and leave background containers untouched
+        {
+            let ws = wm.focused_workspace_mut().unwrap();
+            ws.monocle_container = Some(make_container_with_hwnd(8101));
+            ws.add_container_to_back(make_container_with_hwnd(8102));
+            ws.add_container_to_back(make_container_with_hwnd(8103));
+        }
+        wm.stack_all().unwrap();
+        let ws = wm.focused_workspace().unwrap();
+        assert!(ws.monocle_container.is_some());
+        assert_eq!(ws.containers().len(), 2);
     }
 }
