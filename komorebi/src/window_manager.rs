@@ -586,17 +586,18 @@ impl WindowManager {
         // at the end of this function
         {
             let workspace_matching_rules = WORKSPACE_MATCHING_RULES.lock();
+            if workspace_matching_rules.is_empty() {
+                return Ok(());
+            }
             let regex_identifiers = REGEX_IDENTIFIERS.lock();
+            let mut already_moved_window_handles = self.already_moved_window_handles.lock();
             // Go through all the monitors and workspaces
             for (i, monitor) in self.monitors().iter().enumerate() {
                 for (j, workspace) in monitor.workspaces().iter().enumerate() {
                     // And all the visible windows (at the top of a container)
                     for window in workspace.visible_windows().into_iter().flatten() {
-                        let mut already_moved_window_handles =
-                            self.already_moved_window_handles.lock();
-
-                        if let (Ok(exe_name), Ok(title), Ok(class), Ok(path)) =
-                            (window.exe(), window.title(), window.class(), window.path())
+                        if let (Ok((exe_name, path)), Ok(title), Ok(class)) =
+                            (window.exe_and_path(), window.title(), window.class())
                         {
                             for rule in &*workspace_matching_rules {
                                 let matched = match &rule.matching_rule {
@@ -608,21 +609,16 @@ impl WindowManager {
                                         r,
                                         &regex_identifiers,
                                     ),
-                                    MatchingRule::Composite(r) => {
-                                        let mut composite_results = vec![];
-                                        for identifier in r {
-                                            composite_results.push(should_act_individual(
-                                                &title,
-                                                &exe_name,
-                                                &class,
-                                                &path,
-                                                identifier,
-                                                &regex_identifiers,
-                                            ));
-                                        }
-
-                                        composite_results.iter().all(|&x| x)
-                                    }
+                                    MatchingRule::Composite(r) => r.iter().all(|identifier| {
+                                        should_act_individual(
+                                            &title,
+                                            &exe_name,
+                                            &class,
+                                            &path,
+                                            identifier,
+                                            &regex_identifiers,
+                                        )
+                                    }),
                                 };
 
                                 if matched {
@@ -633,7 +629,7 @@ impl WindowManager {
                                             already_moved_window_handles.insert(window.hwnd);
 
                                             self.add_window_handle_to_move_based_on_workspace_rule(
-                                                &window.title()?,
+                                                &title,
                                                 window.hwnd,
                                                 i,
                                                 j,
@@ -645,7 +641,7 @@ impl WindowManager {
                                         }
                                     } else {
                                         self.add_window_handle_to_move_based_on_workspace_rule(
-                                            &window.title()?,
+                                            &title,
                                             window.hwnd,
                                             i,
                                             j,

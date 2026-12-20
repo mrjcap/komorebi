@@ -206,7 +206,7 @@ impl WindowManager {
 
         #[allow(clippy::useless_asref)]
         // We don't have From implemented for &mut WindowManager
-        let initial_state = State::from(self.as_ref());
+        let initial_state = crate::has_filtered_subscribers().then(|| State::from(self.as_ref()));
 
         let mut force_update_borders = false;
         match message {
@@ -2233,13 +2233,18 @@ if (!(Get-Process komorebi-bar -ErrorAction SilentlyContinue))
         // Update list of known_hwnds and their monitor/workspace index pair
         self.update_known_hwnds();
 
-        notify_subscribers(
-            Notification {
-                event: NotificationEvent::Socket(message.clone()),
-                state: self.as_ref().into(),
-            },
-            initial_state.has_been_modified(self.as_ref()),
-        )?;
+        if crate::has_subscribers() {
+            let state_modified = initial_state
+                .as_ref()
+                .is_none_or(|initial| initial.has_been_modified(self.as_ref()));
+            notify_subscribers(
+                Notification {
+                    event: NotificationEvent::Socket(message.clone()),
+                    state: self.as_ref().into(),
+                },
+                state_modified,
+            )?;
+        }
 
         if force_update_borders {
             border_manager::send_force_update();

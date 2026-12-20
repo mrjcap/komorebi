@@ -359,10 +359,35 @@ pub struct Notification {
     pub state: State,
 }
 
+pub fn has_subscribers() -> bool {
+    !SUBSCRIPTION_SOCKETS.lock().is_empty() || !SUBSCRIPTION_PIPES.lock().is_empty()
+}
+
+pub fn has_filtered_subscribers() -> bool {
+    let sockets = SUBSCRIPTION_SOCKETS.lock();
+    if sockets.is_empty() {
+        return false;
+    }
+    let options = SUBSCRIPTION_SOCKET_OPTIONS.lock();
+    sockets.keys().any(|socket| {
+        options
+            .get(socket)
+            .copied()
+            .unwrap_or_default()
+            .filter_state_changes
+    })
+}
+
 pub fn notify_subscribers(
     notification: Notification,
     state_has_been_modified: bool,
 ) -> eyre::Result<()> {
+    let mut sockets = SUBSCRIPTION_SOCKETS.lock();
+    let mut pipes = SUBSCRIPTION_PIPES.lock();
+    if sockets.is_empty() && pipes.is_empty() {
+        return Ok(());
+    }
+
     let is_override_event = matches!(
         notification.event,
         NotificationEvent::Socket(SocketMessage::AddSubscriberSocket(_))
@@ -374,10 +399,22 @@ pub fn notify_subscribers(
             | NotificationEvent::WindowManager(WindowManagerEvent::Uncloak(_, _))
     );
 
+    let options = SUBSCRIPTION_SOCKET_OPTIONS.lock();
+    let any_socket_needs_send = sockets.keys().any(|socket| {
+        let apply_state_filter = options
+            .get(socket)
+            .copied()
+            .unwrap_or_default()
+            .filter_state_changes;
+        !apply_state_filter || state_has_been_modified || is_override_event
+    });
+
+    if !any_socket_needs_send && pipes.is_empty() {
+        return Ok(());
+    }
+
     let notification = &serde_json::to_string(&notification)?;
     let mut stale_sockets = vec![];
-    let mut sockets = SUBSCRIPTION_SOCKETS.lock();
-    let options = SUBSCRIPTION_SOCKET_OPTIONS.lock();
 
     for (socket, path) in &mut *sockets {
         let apply_state_filter = (*options)
@@ -412,7 +449,6 @@ pub fn notify_subscribers(
     }
 
     let mut stale_pipes = vec![];
-    let mut pipes = SUBSCRIPTION_PIPES.lock();
     for (subscriber, pipe) in &mut *pipes {
         match writeln!(pipe, "{notification}") {
             Ok(()) => {

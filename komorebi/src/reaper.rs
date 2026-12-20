@@ -137,6 +137,7 @@ where
                 "skipping stale reaper notification for window ({}); no longer in any workspace",
                 hwnd,
             );
+            crate::window::evict_meta_cache(*hwnd);
             if wm.known_hwnds.remove(hwnd).is_some() {
                 known_hwnds_changed = true;
             }
@@ -196,6 +197,7 @@ where
         }
 
         if removed {
+            crate::window::evict_meta_cache(*hwnd);
             if wm.known_hwnds.remove(hwnd).is_some() {
                 known_hwnds_changed = true;
             }

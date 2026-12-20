@@ -43,7 +43,10 @@ use crate::window_manager_event::WindowManagerEvent;
 use crate::windows_api;
 use crate::windows_api::WindowsApi;
 use color_eyre::eyre;
+use color_eyre::eyre::OptionExt;
 use crossbeam_utils::atomic::AtomicConsume;
+use lazy_static::lazy_static;
+use parking_lot::Mutex;
 use regex::Regex;
 use serde::Deserialize;
 use serde::Serialize;
@@ -63,6 +66,22 @@ use strum::EnumString;
 use windows::Win32::Foundation::HWND;
 
 pub static MINIMUM_WIDTH: AtomicI32 = AtomicI32::new(0);
+
+#[derive(Default)]
+struct WindowMeta {
+    exe: Option<String>,
+    path: Option<String>,
+    class: Option<String>,
+}
+
+lazy_static! {
+    static ref WINDOW_META_CACHE: Mutex<HashMap<(isize, u32), WindowMeta>> =
+        Mutex::new(HashMap::new());
+}
+
+pub fn evict_meta_cache(hwnd: isize) {
+    WINDOW_META_CACHE.lock().retain(|&(h, _), _| h != hwnd);
+}
 pub static MINIMUM_HEIGHT: AtomicI32 = AtomicI32::new(0);
 
 #[derive(Debug, Default, Clone, Copy, Deserialize, PartialEq)]
@@ -776,20 +795,46 @@ impl Window {
         WindowsApi::window_text_w(self.hwnd)
     }
 
-    pub fn path(self) -> eyre::Result<String> {
+    pub fn exe_and_path(self) -> eyre::Result<(String, String)> {
         let (process_id, _) = WindowsApi::window_thread_process_id(self.hwnd);
+        if process_id != 0 {
+            let cache = WINDOW_META_CACHE.lock();
+            if let Some(meta) = cache.get(&(self.hwnd, process_id))
+                && let (Some(exe), Some(path)) = (&meta.exe, &meta.path)
+            {
+                return Ok((exe.clone(), path.clone()));
+            }
+        }
+
         let handle = WindowsApi::process_handle(process_id)?;
-        let path = WindowsApi::exe_path(handle);
+        let path_res = WindowsApi::exe_path(handle);
         WindowsApi::close_process(handle)?;
-        path
+        let path = path_res?;
+        let exe = path
+            .split('\\')
+            .next_back()
+            .ok_or_eyre("there is no last element")?
+            .to_string();
+
+        if process_id != 0 {
+            let mut cache = WINDOW_META_CACHE.lock();
+            if cache.len() >= 1024 {
+                cache.clear();
+            }
+            let entry = cache.entry((self.hwnd, process_id)).or_default();
+            entry.exe = Some(exe.clone());
+            entry.path = Some(path.clone());
+        }
+
+        Ok((exe, path))
+    }
+
+    pub fn path(self) -> eyre::Result<String> {
+        self.exe_and_path().map(|(_, path)| path)
     }
 
     pub fn exe(self) -> eyre::Result<String> {
-        let (process_id, _) = WindowsApi::window_thread_process_id(self.hwnd);
-        let handle = WindowsApi::process_handle(process_id)?;
-        let exe = WindowsApi::exe(handle);
-        WindowsApi::close_process(handle)?;
-        exe
+        self.exe_and_path().map(|(exe, _)| exe)
     }
 
     pub fn process_id(self) -> u32 {
@@ -798,7 +843,26 @@ impl Window {
     }
 
     pub fn class(self) -> eyre::Result<String> {
-        WindowsApi::real_window_class_w(self.hwnd)
+        let (process_id, _) = WindowsApi::window_thread_process_id(self.hwnd);
+        if process_id != 0 {
+            let cache = WINDOW_META_CACHE.lock();
+            if let Some(meta) = cache.get(&(self.hwnd, process_id))
+                && let Some(class) = &meta.class
+            {
+                return Ok(class.clone());
+            }
+        }
+
+        let class = WindowsApi::real_window_class_w(self.hwnd)?;
+        if process_id != 0 {
+            let mut cache = WINDOW_META_CACHE.lock();
+            if cache.len() >= 1024 {
+                cache.clear();
+            }
+            let entry = cache.entry((self.hwnd, process_id)).or_default();
+            entry.class = Some(class.clone());
+        }
+        Ok(class)
     }
 
     pub fn is_cloaked(self) -> eyre::Result<bool> {
@@ -873,9 +937,9 @@ impl Window {
 
         debug.has_minimum_height = true;
 
-        if self.title().is_err() {
+        let Ok(title) = self.title() else {
             return Ok(false);
-        }
+        };
 
         debug.has_title = true;
 
@@ -901,7 +965,7 @@ impl Window {
             (true, _) |
             // If not allowing cloaked windows, we need to ensure the window is not cloaked
             (false, false) => {
-                if let (Ok(title), Ok(exe_name), Ok(class), Ok(path)) = (self.title(), self.exe(), self.class(), self.path()) {
+                if let (Ok((exe_name, path)), Ok(class)) = (self.exe_and_path(), self.class()) {
                     debug.title = Some(title.clone());
                     debug.exe_name = Some(exe_name.clone());
                     debug.class = Some(class.clone());
@@ -1121,42 +1185,34 @@ pub fn should_act(
     identifiers: &[MatchingRule],
     regex_identifiers: &HashMap<String, Regex>,
 ) -> Option<MatchingRule> {
-    let mut matching_rule = None;
-    for rule in identifiers {
-        match rule {
-            MatchingRule::Simple(identifier) => {
-                if should_act_individual(
+    for rule in identifiers.iter().rev() {
+        let matched = match rule {
+            MatchingRule::Simple(identifier) => should_act_individual(
+                title,
+                exe_name,
+                class,
+                path,
+                identifier,
+                regex_identifiers,
+            ),
+            MatchingRule::Composite(identifiers) => identifiers.iter().all(|identifier| {
+                should_act_individual(
                     title,
                     exe_name,
                     class,
                     path,
                     identifier,
                     regex_identifiers,
-                ) {
-                    matching_rule = Some(rule.clone());
-                };
-            }
-            MatchingRule::Composite(identifiers) => {
-                let mut composite_results = vec![];
-                for identifier in identifiers {
-                    composite_results.push(should_act_individual(
-                        title,
-                        exe_name,
-                        class,
-                        path,
-                        identifier,
-                        regex_identifiers,
-                    ));
-                }
+                )
+            }),
+        };
 
-                if composite_results.iter().all(|&x| x) {
-                    matching_rule = Some(rule.clone());
-                }
-            }
+        if matched {
+            return Some(rule.clone());
         }
     }
 
-    matching_rule
+    None
 }
 
 pub fn should_act_individual(
@@ -1492,5 +1548,45 @@ mod tests {
 
         assert_eq!(ops, vec!["restore:10", "cloak:10", "restore:20", "cloak:20"]);
         assert_eq!(recorded, vec![vec![10, 20]]);
+    }
+
+    #[test]
+    fn test_should_act_preserves_last_match_and_evict_meta_cache() {
+        let rules = vec![
+            MatchingRule::Simple(IdWithIdentifier {
+                kind: ApplicationIdentifier::Exe,
+                id: String::from("app.exe"),
+                matching_strategy: Some(MatchingStrategy::Equals),
+            }),
+            MatchingRule::Composite(vec![
+                IdWithIdentifier {
+                    kind: ApplicationIdentifier::Exe,
+                    id: String::from("app.exe"),
+                    matching_strategy: Some(MatchingStrategy::Equals),
+                },
+                IdWithIdentifier {
+                    kind: ApplicationIdentifier::Title,
+                    id: String::from("Main"),
+                    matching_strategy: Some(MatchingStrategy::Contains),
+                },
+            ]),
+        ];
+        let regexes = HashMap::new();
+        let matched = should_act("Main Window", "app.exe", "Cls", "C:\\app.exe", &rules, &regexes);
+        assert_eq!(matched, Some(rules[1].clone()));
+
+        {
+            let mut cache = WINDOW_META_CACHE.lock();
+            cache.insert(
+                (999_001, 42),
+                WindowMeta {
+                    exe: Some(String::from("app.exe")),
+                    path: Some(String::from("C:\\app.exe")),
+                    class: Some(String::from("Cls")),
+                },
+            );
+        }
+        evict_meta_cache(999_001);
+        assert!(!WINDOW_META_CACHE.lock().contains_key(&(999_001, 42)));
     }
 }

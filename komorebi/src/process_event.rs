@@ -257,7 +257,7 @@ impl WindowManager {
 
         #[allow(clippy::useless_asref)]
         // We don't have From implemented for &mut WindowManager
-        let initial_state = State::from(self.as_ref());
+        let initial_state = crate::has_filtered_subscribers().then(|| State::from(self.as_ref()));
 
         // Make sure we have the most recently focused monitor from any event
         match event {
@@ -307,6 +307,7 @@ impl WindowManager {
             }
             WindowManagerEvent::Destroy(_, window) | WindowManagerEvent::Unmanage(window) => {
                 crate::live_resize::on_window_destroyed(window.hwnd);
+                crate::window::evict_meta_cache(window.hwnd);
 
                 if self.focused_workspace()?.contains_window(window.hwnd) {
                     self.focused_workspace_mut()?.remove_window(window.hwnd)?;
@@ -935,13 +936,18 @@ impl WindowManager {
         // Update list of known_hwnds and their monitor/workspace index pair
         self.update_known_hwnds();
 
-        notify_subscribers(
-            Notification {
-                event: NotificationEvent::WindowManager(event),
-                state: self.as_ref().into(),
-            },
-            initial_state.has_been_modified(self.as_ref()),
-        )?;
+        if crate::has_subscribers() {
+            let state_modified = initial_state
+                .as_ref()
+                .is_none_or(|initial| initial.has_been_modified(self.as_ref()));
+            notify_subscribers(
+                Notification {
+                    event: NotificationEvent::WindowManager(event),
+                    state: self.as_ref().into(),
+                },
+                state_modified,
+            )?;
+        }
 
         border_manager::send_notification(Some(event.hwnd()));
         transparency_manager::send_notification();
