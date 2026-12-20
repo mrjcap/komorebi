@@ -1497,43 +1497,55 @@ impl WindowManager {
         let known_transparent_hwnds = transparency_manager::known_hwnds();
         let border_implementation = border_manager::IMPLEMENTATION.load();
 
+        let restore_window = |window: &Window| -> eyre::Result<()> {
+            let should_remove_titlebar_for_window = should_act(
+                &window.title().unwrap_or_default(),
+                &window.exe().unwrap_or_default(),
+                &window.class().unwrap_or_default(),
+                &window.path().unwrap_or_default(),
+                &no_titlebar,
+                &regex_identifiers,
+            )
+            .is_some();
+
+            if should_remove_titlebar_for_window {
+                window.add_title_bar()?;
+            }
+
+            if known_transparent_hwnds.contains(&window.hwnd) {
+                window.opaque()?;
+            }
+
+            if matches!(border_implementation, BorderImplementation::Windows) {
+                window.remove_accent()?;
+            }
+
+            if !ignore_restore {
+                window.restore();
+            }
+
+            Ok(())
+        };
+
         for monitor in self.monitors_mut() {
             for workspace in monitor.workspaces_mut() {
                 if let Some(monocle) = &workspace.monocle_container {
                     for window in monocle.windows() {
-                        if matches!(border_implementation, BorderImplementation::Windows) {
-                            window.remove_accent()?;
-                        }
+                        restore_window(window)?;
                     }
                 }
 
-                for containers in workspace.containers_mut() {
-                    for window in containers.windows_mut() {
-                        let should_remove_titlebar_for_window = should_act(
-                            &window.title().unwrap_or_default(),
-                            &window.exe().unwrap_or_default(),
-                            &window.class().unwrap_or_default(),
-                            &window.path().unwrap_or_default(),
-                            &no_titlebar,
-                            &regex_identifiers,
-                        )
-                        .is_some();
+                if let Some(window) = &workspace.maximized_window {
+                    restore_window(window)?;
+                }
 
-                        if should_remove_titlebar_for_window {
-                            window.add_title_bar()?;
-                        }
+                for window in workspace.floating_windows() {
+                    restore_window(window)?;
+                }
 
-                        if known_transparent_hwnds.contains(&window.hwnd) {
-                            window.opaque()?;
-                        }
-
-                        if matches!(border_implementation, BorderImplementation::Windows) {
-                            window.remove_accent()?;
-                        }
-
-                        if !ignore_restore {
-                            window.restore();
-                        }
+                for container in workspace.containers_mut() {
+                    for window in container.windows_mut() {
+                        restore_window(window)?;
                     }
                 }
             }
@@ -1884,11 +1896,18 @@ impl WindowManager {
             bail!("there is no monitor at index {idx}");
         }
 
+        let origin_monitor_idx = self.focused_monitor_idx();
         let mouse_follows_focus = self.mouse_follows_focus;
         let offset = self.work_area_offset;
         let workspace = self
             .remove_focused_workspace()
             .ok_or_eyre("there is no workspace")?;
+
+        if origin_monitor_idx != idx
+            && let Some(origin_monitor) = self.monitors_mut().get_mut(origin_monitor_idx)
+        {
+            origin_monitor.load_focused_workspace(false)?;
+        }
 
         {
             let target_monitor: &mut Monitor = self
@@ -6480,5 +6499,83 @@ mod tests {
         assert_eq!(ws.floating_windows().len(), 1);
         assert_eq!(ws.containers().len(), 1);
         assert_eq!(ws.layer, WorkspaceLayer::Floating);
+    }
+
+    #[test]
+    fn test_ext03_restore_all_windows_restores_floating_maximized_and_monocle() {
+        let (mut wm, _ctx) = setup_window_manager();
+        let mut m = make_test_monitor(0);
+        let hwnds = [7001, 7002, 7003, 7004];
+        {
+            let ws = m.focused_workspace_mut().unwrap();
+            ws.add_container_to_back(make_container_with_hwnd(7001));
+            ws.floating_windows_mut().push_back(Window::from(7002));
+            ws.maximized_window = Some(Window::from(7003));
+            ws.monocle_container = Some(make_container_with_hwnd(7004));
+        }
+        wm.monitors_mut().push_back(m);
+
+        {
+            let mut hidden = crate::HIDDEN_HWNDS.lock();
+            for h in hwnds {
+                if !hidden.contains(&h) {
+                    hidden.push(h);
+                }
+            }
+        }
+
+        wm.restore_all_windows(false).unwrap();
+
+        let remaining: Vec<isize> = {
+            let mut hidden = crate::HIDDEN_HWNDS.lock();
+            let rem = hwnds
+                .iter()
+                .copied()
+                .filter(|h| hidden.contains(h))
+                .collect();
+            hidden.retain(|h| !hwnds.contains(h));
+            rem
+        };
+
+        assert!(
+            remaining.is_empty(),
+            "restore_all_windows left non-tiled windows hidden: {remaining:?}"
+        );
+    }
+
+    #[test]
+    fn test_ext07_move_workspace_to_monitor_loads_origin_monitor_workspace() {
+        let (mut wm, _ctx) = setup_window_manager();
+        let mut m0 = make_test_monitor(0);
+        let m1 = make_test_monitor(1);
+
+        // m0 has 2 workspaces: ws0 (hidden, hwnd 7201) and ws1 (focused, hwnd 7202)
+        m0.workspaces_mut()[0].add_container_to_back(make_container_with_hwnd(7201));
+        m0.focus_workspace(1).unwrap();
+        m0.workspaces_mut()[1].add_container_to_back(make_container_with_hwnd(7202));
+
+        wm.monitors_mut().push_back(m0);
+        wm.monitors_mut().push_back(m1);
+
+        {
+            let mut hidden = crate::HIDDEN_HWNDS.lock();
+            if !hidden.contains(&7201) {
+                hidden.push(7201);
+            }
+        }
+
+        let _ = wm.move_workspace_to_monitor(1);
+
+        let still_hidden = {
+            let mut hidden = crate::HIDDEN_HWNDS.lock();
+            let found = hidden.contains(&7201);
+            hidden.retain(|&h| h != 7201 && h != 7202);
+            found
+        };
+
+        assert!(
+            !still_hidden,
+            "origin monitor's newly focused workspace remained hidden after move_workspace_to_monitor"
+        );
     }
 }

@@ -554,7 +554,12 @@ impl Workspace {
             && let Some(window) = container.focused_window()
         {
             container.restore();
-            window.focus(mouse_follows_focus)?;
+            if let Some(maximized_window) = self.maximized_window {
+                maximized_window.restore();
+                maximized_window.focus(mouse_follows_focus)?;
+            } else {
+                window.focus(mouse_follows_focus)?;
+            }
             return self.apply_wallpaper(hmonitor, monitor_wp);
         }
 
@@ -3207,5 +3212,37 @@ mod tests {
         assert!(ws.maximized_window.is_none());
         assert_eq!(ws.containers().len(), 1);
         assert_eq!(ws.layer, WorkspaceLayer::Tiling);
+    }
+
+    #[test]
+    fn test_ext03_workspace_restore_restores_maximized_when_monocle_active() {
+        let mut ws = Workspace::default();
+        let mut monocle = Container::default();
+        monocle.windows_mut().push_back(Window::from(7101));
+        ws.monocle_container = Some(monocle);
+        ws.maximized_window = Some(Window::from(7102));
+
+        {
+            let mut hidden = crate::HIDDEN_HWNDS.lock();
+            for h in [7101, 7102] {
+                if !hidden.contains(&h) {
+                    hidden.push(h);
+                }
+            }
+        }
+
+        let _ = ws.restore(false, 0, &None);
+
+        let max_still_hidden = {
+            let mut hidden = crate::HIDDEN_HWNDS.lock();
+            let found = hidden.contains(&7102);
+            hidden.retain(|&h| h != 7101 && h != 7102);
+            found
+        };
+
+        assert!(
+            !max_still_hidden,
+            "maximized window remained hidden when monocle_container was also active"
+        );
     }
 }
