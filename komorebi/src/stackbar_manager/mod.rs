@@ -4,9 +4,11 @@ use crate::DEFAULT_CONTAINER_PADDING;
 use crate::WindowManager;
 use crate::WindowsApi;
 use crate::container::Container;
+use crate::core::Rect;
 use crate::core::StackbarLabel;
 use crate::core::StackbarMode;
 use crate::stackbar_manager::stackbar::Stackbar;
+use crate::workspace::Workspace;
 use crossbeam_channel::Receiver;
 use crossbeam_channel::Sender;
 use crossbeam_utils::atomic::AtomicCell;
@@ -63,8 +65,12 @@ pub fn send_notification() {
 }
 
 pub fn should_have_stackbar(window_count: usize) -> bool {
-    match STACKBAR_MODE.load() {
-        StackbarMode::Always => true,
+    should_have_stackbar_for_mode(STACKBAR_MODE.load(), window_count)
+}
+
+const fn should_have_stackbar_for_mode(mode: StackbarMode, window_count: usize) -> bool {
+    match mode {
+        StackbarMode::Always => window_count > 0,
         StackbarMode::OnStack => window_count > 1,
         StackbarMode::Never => false,
     }
@@ -85,136 +91,402 @@ pub fn listen_for_notifications(wm: Arc<Mutex<WindowManager>>) {
     });
 }
 
+trait StackbarOps: Sized {
+    fn create_bar(id: &str) -> color_eyre::Result<Self>;
+    fn destroy_bar(&self) -> color_eyre::Result<()>;
+    fn update_bar(
+        &mut self,
+        container_padding: i32,
+        container: &mut Container,
+        rect: &Rect,
+    ) -> color_eyre::Result<()>;
+}
+
+impl StackbarOps for Stackbar {
+    fn create_bar(id: &str) -> color_eyre::Result<Self> {
+        Self::create(id)
+    }
+
+    fn destroy_bar(&self) -> color_eyre::Result<()> {
+        self.destroy()
+    }
+
+    fn update_bar(
+        &mut self,
+        container_padding: i32,
+        container: &mut Container,
+        rect: &Rect,
+    ) -> color_eyre::Result<()> {
+        self.update(container_padding, container, rect)
+    }
+}
+
+fn remove_monitor_stackbars<S: StackbarOps>(
+    monitor_idx: usize,
+    stackbars: &mut HashMap<String, S>,
+    stackbars_monitors: &mut HashMap<String, usize>,
+    keep_ids: Option<&[String]>,
+) -> color_eyre::Result<()> {
+    let mut to_remove = vec![];
+    for (id, stackbar) in stackbars.iter() {
+        let on_monitor = stackbars_monitors.get(id).copied().unwrap_or_default() == monitor_idx;
+        let should_keep = keep_ids.is_some_and(|ids| ids.contains(id));
+        if on_monitor && !should_keep {
+            stackbar.destroy_bar()?;
+            to_remove.push(id.clone());
+        }
+    }
+
+    for id in &to_remove {
+        stackbars.remove(id);
+        stackbars_monitors.remove(id);
+    }
+
+    Ok(())
+}
+
+fn sync_stackbars_with<'a, S, I, Fg, Wr>(
+    mode: StackbarMode,
+    temporarily_disabled: bool,
+    workspaces: I,
+    stackbars: &mut HashMap<String, S>,
+    stackbars_monitors: &mut HashMap<String, usize>,
+    foreground_zoomed: Fg,
+    window_rect: Wr,
+) -> color_eyre::Result<()>
+where
+    S: StackbarOps,
+    I: IntoIterator<Item = (usize, &'a mut Workspace)>,
+    Fg: Fn() -> (isize, bool),
+    Wr: Fn(isize) -> color_eyre::Result<Rect>,
+{
+    // If stackbars are disabled
+    if matches!(mode, StackbarMode::Never) || temporarily_disabled {
+        for stackbar in stackbars.values() {
+            stackbar.destroy_bar()?;
+        }
+
+        stackbars.clear();
+        stackbars_monitors.clear();
+        return Ok(());
+    }
+
+    let (fg_hwnd, fg_is_zoomed) = foreground_zoomed();
+
+    for (monitor_idx, ws) in workspaces {
+        // Workspaces with tiling disabled don't have stackbars
+        if !ws.tile {
+            remove_monitor_stackbars(monitor_idx, stackbars, stackbars_monitors, None)?;
+            continue;
+        }
+
+        let is_maximized = ws.maximized_window.is_some()
+            || (fg_is_zoomed && fg_hwnd != 0 && ws.contains_window(fg_hwnd));
+
+        // Handle the monocle container separately
+        if ws.monocle_container.is_some() || is_maximized {
+            // Destroy any stackbars associated with the focused workspace
+            remove_monitor_stackbars(monitor_idx, stackbars, stackbars_monitors, None)?;
+            continue;
+        }
+
+        // Destroy any stackbars not associated with the focused workspace
+        let container_ids = ws
+            .containers()
+            .iter()
+            .map(|c| c.id.clone())
+            .collect::<Vec<_>>();
+
+        remove_monitor_stackbars(
+            monitor_idx,
+            stackbars,
+            stackbars_monitors,
+            Some(&container_ids),
+        )?;
+
+        let container_padding = ws
+            .container_padding
+            .unwrap_or_else(|| DEFAULT_CONTAINER_PADDING.load_consume());
+
+        'containers: for container in ws.containers_mut() {
+            let focused_window = container.focused_window().copied();
+            let should_add_stackbar =
+                should_have_stackbar_for_mode(mode, container.windows().len())
+                    && focused_window.is_some();
+
+            if !should_add_stackbar {
+                if let Some(stackbar) = stackbars.get(&container.id) {
+                    stackbar.destroy_bar()?;
+                }
+
+                stackbars.remove(&container.id);
+                stackbars_monitors.remove(&container.id);
+                continue 'containers;
+            }
+
+            let Some(focused_window) = focused_window else {
+                continue 'containers;
+            };
+
+            // Get the stackbar entry for this container from the map or create one
+            let stackbar = match stackbars.entry(container.id.clone()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    if let Ok(stackbar) = S::create_bar(&container.id) {
+                        entry.insert(stackbar)
+                    } else {
+                        continue 'containers;
+                    }
+                }
+            };
+
+            stackbars_monitors.insert(container.id.clone(), monitor_idx);
+
+            let rect = window_rect(focused_window.hwnd)?;
+
+            stackbar.update_bar(container_padding, container, &rect)?;
+        }
+    }
+
+    Ok(())
+}
+
 pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result<()> {
     tracing::info!("listening");
 
     let receiver = event_rx();
 
-    'receiver: for _ in receiver {
+    for _ in receiver {
         let mut stackbars = STACKBAR_STATE.lock();
         let mut stackbars_monitors = STACKBARS_MONITORS.lock();
 
         // Check the wm state every time we receive a notification
         let mut state = wm.lock();
 
-        // If stackbars are disabled
-        if matches!(STACKBAR_MODE.load(), StackbarMode::Never)
-            || STACKBAR_TEMPORARILY_DISABLED.load(Ordering::SeqCst)
-        {
-            for stackbar in stackbars.values() {
-                stackbar.destroy()?;
-            }
+        let workspaces = state
+            .monitors_mut()
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(monitor_idx, m)| m.focused_workspace_mut().map(|ws| (monitor_idx, ws)));
 
-            stackbars.clear();
-            continue 'receiver;
-        }
-
-        for (monitor_idx, m) in state.monitors_mut().iter_mut().enumerate() {
-            // Only operate on the focused workspace of each monitor
-            if let Some(ws) = m.focused_workspace_mut() {
-                // Workspaces with tiling disabled don't have stackbars
-                if !ws.tile {
-                    let mut to_remove = vec![];
-                    for (id, border) in stackbars.iter() {
-                        if stackbars_monitors.get(id).copied().unwrap_or_default() == monitor_idx {
-                            border.destroy()?;
-                            to_remove.push(id.clone());
-                        }
-                    }
-
-                    for id in &to_remove {
-                        stackbars.remove(id);
-                    }
-
-                    continue 'receiver;
-                }
-
-                let is_maximized =
-                    WindowsApi::is_zoomed(WindowsApi::foreground_window().unwrap_or_default());
-
-                // Handle the monocle container separately
-                if ws.monocle_container.is_some() || is_maximized {
-                    // Destroy any stackbars associated with the focused workspace
-                    let mut to_remove = vec![];
-                    for (id, stackbar) in stackbars.iter() {
-                        if stackbars_monitors.get(id).copied().unwrap_or_default() == monitor_idx {
-                            stackbar.destroy()?;
-                            to_remove.push(id.clone());
-                        }
-                    }
-
-                    for id in &to_remove {
-                        stackbars.remove(id);
-                    }
-
-                    continue 'receiver;
-                }
-
-                // Destroy any stackbars not associated with the focused workspace
-                let container_ids = ws
-                    .containers()
-                    .iter()
-                    .map(|c| c.id.clone())
-                    .collect::<Vec<_>>();
-
-                let mut to_remove = vec![];
-                for (id, stackbar) in stackbars.iter() {
-                    if stackbars_monitors.get(id).copied().unwrap_or_default() == monitor_idx
-                        && !container_ids.contains(id)
-                    {
-                        stackbar.destroy()?;
-                        to_remove.push(id.clone());
-                    }
-                }
-
-                for id in &to_remove {
-                    stackbars.remove(id);
-                }
-
-                let container_padding = ws
-                    .container_padding
-                    .unwrap_or_else(|| DEFAULT_CONTAINER_PADDING.load_consume());
-
-                'containers: for container in ws.containers_mut() {
-                    let should_add_stackbar = match STACKBAR_MODE.load() {
-                        StackbarMode::Always => true,
-                        StackbarMode::OnStack => container.windows().len() > 1,
-                        StackbarMode::Never => false,
-                    };
-
-                    if !should_add_stackbar {
-                        if let Some(stackbar) = stackbars.get(&container.id) {
-                            stackbar.destroy()?
-                        }
-
-                        stackbars.remove(&container.id);
-                        stackbars_monitors.remove(&container.id);
-                        continue 'containers;
-                    }
-
-                    // Get the stackbar entry for this container from the map or create one
-                    let stackbar = match stackbars.entry(container.id.clone()) {
-                        Entry::Occupied(entry) => entry.into_mut(),
-                        Entry::Vacant(entry) => {
-                            if let Ok(stackbar) = Stackbar::create(&container.id) {
-                                entry.insert(stackbar)
-                            } else {
-                                continue 'receiver;
-                            }
-                        }
-                    };
-
-                    stackbars_monitors.insert(container.id.clone(), monitor_idx);
-
-                    let rect = WindowsApi::window_rect(
-                        container.focused_window().copied().unwrap_or_default().hwnd,
-                    )?;
-
-                    stackbar.update(container_padding, container, &rect)?;
-                }
-            }
-        }
+        sync_stackbars_with(
+            STACKBAR_MODE.load(),
+            STACKBAR_TEMPORARILY_DISABLED.load(Ordering::SeqCst),
+            workspaces,
+            &mut stackbars,
+            &mut stackbars_monitors,
+            || {
+                let hwnd = WindowsApi::foreground_window().unwrap_or_default();
+                (hwnd, WindowsApi::is_zoomed(hwnd))
+            },
+            WindowsApi::window_rect,
+        )?;
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::window::Window;
+    use color_eyre::eyre::eyre;
+
+    #[derive(Debug, Default)]
+    struct FakeStackbar {
+        id: String,
+        updates: usize,
+    }
+
+    impl StackbarOps for FakeStackbar {
+        fn create_bar(id: &str) -> color_eyre::Result<Self> {
+            Ok(Self {
+                id: id.to_string(),
+                updates: 0,
+            })
+        }
+
+        fn destroy_bar(&self) -> color_eyre::Result<()> {
+            let _ = &self.id;
+            Ok(())
+        }
+
+        fn update_bar(
+            &mut self,
+            _container_padding: i32,
+            _container: &mut Container,
+            _rect: &Rect,
+        ) -> color_eyre::Result<()> {
+            self.updates += 1;
+            Ok(())
+        }
+    }
+
+    fn make_container(id: &str, hwnds: &[isize]) -> Container {
+        let mut c = Container::default();
+        c.id = id.to_string();
+        for &hwnd in hwnds {
+            c.windows_mut().push_back(Window::from(hwnd));
+        }
+        c
+    }
+
+    #[test]
+    fn should_have_stackbar_always_is_false_for_empty_container() {
+        let prev = STACKBAR_MODE.swap(StackbarMode::Always);
+        let empty = should_have_stackbar(0);
+        let single = should_have_stackbar(1);
+        STACKBAR_MODE.store(prev);
+
+        assert!(!empty, "empty container must never have a stackbar in Always mode");
+        assert!(single, "single-window container should have a stackbar in Always mode");
+    }
+
+    #[test]
+    fn always_mode_skips_empty_container_without_calling_window_rect_zero() {
+        // Reproduces Ext04 NoStackbarError: StackbarMode::Always with an empty container
+        let mut ws0 = Workspace::default();
+        ws0.containers_mut().push_back(make_container("empty", &[]));
+        ws0.containers_mut().push_back(make_container("c1", &[101]));
+
+        let mut stackbars: HashMap<String, FakeStackbar> = HashMap::new();
+        let mut stackbars_monitors: HashMap<String, usize> = HashMap::new();
+
+        let result = sync_stackbars_with(
+            StackbarMode::Always,
+            false,
+            [(0, &mut ws0)],
+            &mut stackbars,
+            &mut stackbars_monitors,
+            || (0, false),
+            |hwnd| {
+                if hwnd == 0 {
+                    Err(eyre!("window_rect(0) called for empty container"))
+                } else {
+                    Ok(Rect::default())
+                }
+            },
+        );
+
+        assert!(result.is_ok(), "unexpected error: {result:?}");
+        assert!(!stackbars.contains_key("empty"));
+        assert!(!stackbars_monitors.contains_key("empty"));
+        assert!(stackbars.contains_key("c1"));
+        assert_eq!(stackbars_monitors.get("c1"), Some(&0));
+    }
+
+    #[test]
+    fn monocle_on_monitor_0_does_not_skip_monitor_1_stackbar() {
+        // Reproduces Ext04 StackbarSyncedM2: Monitor 0 in monocle must not abort Monitor 1 sync
+        let mut ws0 = Workspace {
+            monocle_container: Some(make_container("m0-monocle", &[10])),
+            ..Workspace::default()
+        };
+
+        let mut ws1 = Workspace::default();
+        ws1.containers_mut().push_back(make_container("m1-stack", &[20, 21]));
+
+        let mut stackbars: HashMap<String, FakeStackbar> = HashMap::new();
+        let mut stackbars_monitors: HashMap<String, usize> = HashMap::new();
+        stackbars.insert(
+            "m0-old".to_string(),
+            FakeStackbar {
+                id: "m0-old".to_string(),
+                updates: 0,
+            },
+        );
+        stackbars_monitors.insert("m0-old".to_string(), 0);
+
+        sync_stackbars_with(
+            StackbarMode::OnStack,
+            false,
+            [(0, &mut ws0), (1, &mut ws1)],
+            &mut stackbars,
+            &mut stackbars_monitors,
+            || (0, false),
+            |_| Ok(Rect::default()),
+        )
+        .expect("sync should succeed");
+
+        assert!(!stackbars.contains_key("m0-old"));
+        assert!(!stackbars_monitors.contains_key("m0-old"));
+        assert!(stackbars.contains_key("m1-stack"));
+        assert_eq!(stackbars_monitors.get("m1-stack"), Some(&1));
+    }
+
+    #[test]
+    fn untiled_monitor_0_does_not_skip_monitor_1_stackbar() {
+        let mut ws0 = Workspace {
+            tile: false,
+            ..Workspace::default()
+        };
+        let mut ws1 = Workspace::default();
+        ws1.containers_mut().push_back(make_container("m1-stack", &[30, 31]));
+
+        let mut stackbars: HashMap<String, FakeStackbar> = HashMap::new();
+        let mut stackbars_monitors: HashMap<String, usize> = HashMap::new();
+        stackbars.insert(
+            "m0-old".to_string(),
+            FakeStackbar {
+                id: "m0-old".to_string(),
+                updates: 0,
+            },
+        );
+        stackbars_monitors.insert("m0-old".to_string(), 0);
+
+        sync_stackbars_with(
+            StackbarMode::OnStack,
+            false,
+            [(0, &mut ws0), (1, &mut ws1)],
+            &mut stackbars,
+            &mut stackbars_monitors,
+            || (0, false),
+            |_| Ok(Rect::default()),
+        )
+        .expect("sync should succeed");
+
+        assert!(!stackbars.contains_key("m0-old"));
+        assert!(!stackbars_monitors.contains_key("m0-old"));
+        assert!(stackbars.contains_key("m1-stack"));
+        assert_eq!(stackbars_monitors.get("m1-stack"), Some(&1));
+    }
+
+    #[test]
+    fn maximized_window_on_monitor_0_does_not_clobber_monitor_1_stackbar() {
+        let mut ws0 = Workspace {
+            maximized_window: Some(Window::from(40)),
+            ..Workspace::default()
+        };
+
+        let mut ws1 = Workspace::default();
+        ws1.containers_mut().push_back(make_container("m1-stack", &[50, 51]));
+
+        let mut stackbars: HashMap<String, FakeStackbar> = HashMap::new();
+        let mut stackbars_monitors: HashMap<String, usize> = HashMap::new();
+        stackbars.insert(
+            "m0-old".to_string(),
+            FakeStackbar {
+                id: "m0-old".to_string(),
+                updates: 0,
+            },
+        );
+        stackbars_monitors.insert("m0-old".to_string(), 0);
+
+        // Foreground window is the zoomed window 40 on Monitor 0
+        sync_stackbars_with(
+            StackbarMode::OnStack,
+            false,
+            [(0, &mut ws0), (1, &mut ws1)],
+            &mut stackbars,
+            &mut stackbars_monitors,
+            || (40, true),
+            |_| Ok(Rect::default()),
+        )
+        .expect("sync should succeed");
+
+        assert!(!stackbars.contains_key("m0-old"));
+        assert!(!stackbars_monitors.contains_key("m0-old"));
+        assert!(stackbars.contains_key("m1-stack"));
+        assert_eq!(stackbars_monitors.get("m1-stack"), Some(&1));
+    }
 }

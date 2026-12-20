@@ -395,6 +395,7 @@ pub fn listen_for_notifications(wm: Arc<Mutex<WindowManager>>) {
                 }
                 Err(error) => {
                     tracing::warn!("restarting failed thread: {}", error);
+                    std::thread::sleep(std::time::Duration::from_millis(250));
                 }
             }
         }
@@ -458,11 +459,14 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
                                 WindowKind::Monocle
                             };
 
-                            monocle
-                                .focused_window()
-                                .copied()
-                                .unwrap_or_default()
-                                .set_accent(window_kind_colour(window_kind))?;
+                            if let Some(window) = monocle.focused_window().copied()
+                                && let Err(error) = window.set_accent(window_kind_colour(window_kind))
+                            {
+                                tracing::debug!(
+                                    "border: failed to set accent for monocle {}: {error}",
+                                    window.hwnd
+                                );
+                            }
 
                             if ws.layer == WorkspaceLayer::Floating {
                                 for window in ws.floating_windows() {
@@ -472,7 +476,14 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
                                         window_kind = WindowKind::Floating;
                                     }
 
-                                    window.set_accent(window_kind_colour(window_kind))?;
+                                    if let Err(error) =
+                                        window.set_accent(window_kind_colour(window_kind))
+                                    {
+                                        tracing::debug!(
+                                            "border: failed to set accent for floating {}: {error}",
+                                            window.hwnd
+                                        );
+                                    }
                                 }
                             }
                             continue 'monitors;
@@ -493,10 +504,14 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
                                 WindowKind::Single
                             };
 
-                            c.focused_window()
-                                .copied()
-                                .unwrap_or_default()
-                                .set_accent(window_kind_colour(window_kind))?;
+                            if let Some(window) = c.focused_window().copied()
+                                && let Err(error) = window.set_accent(window_kind_colour(window_kind))
+                            {
+                                tracing::debug!(
+                                    "border: failed to set accent for container {}: {error}",
+                                    window.hwnd
+                                );
+                            }
                         }
 
                         for window in ws.floating_windows() {
@@ -506,7 +521,12 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
                                 window_kind = WindowKind::Floating;
                             }
 
-                            window.set_accent(window_kind_colour(window_kind))?;
+                            if let Err(error) = window.set_accent(window_kind_colour(window_kind)) {
+                                tracing::debug!(
+                                    "border: failed to set accent for floating {}: {error}",
+                                    window.hwnd
+                                );
+                            }
                         }
                     }
                 }
@@ -680,12 +700,27 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
                                 );
                                 border.window_rect
                             } else {
-                                WindowsApi::window_rect(focused_window_hwnd)?
+                                match WindowsApi::window_rect(focused_window_hwnd) {
+                                    Ok(rect) => rect,
+                                    Err(error) => {
+                                        tracing::debug!(
+                                            "border: failed to read rect for monocle {focused_window_hwnd}: {error}"
+                                        );
+                                        let _ = remove_border(&id, &mut borders, &mut windows_borders);
+                                        continue 'monitors;
+                                    }
+                                }
                             };
                             border.window_rect = rect;
 
                             if new_border {
-                                border.set_position(&rect, focused_window_hwnd)?;
+                                if let Err(error) = border.set_position(&rect, focused_window_hwnd) {
+                                    tracing::debug!(
+                                        "border: failed to position monocle border for {focused_window_hwnd}: {error}"
+                                    );
+                                    let _ = remove_border(&id, &mut borders, &mut windows_borders);
+                                    continue 'monitors;
+                                }
                             } else if matches!(notification, Notification::ForceUpdate) {
                                 // Update the border brushes if there was a forced update
                                 // notification and this is not a new border (new border's
@@ -885,7 +920,13 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
                                     border.request_brush_update();
                                 }
                                 step("putting a border in place");
-                                border.set_position(&rect, focused_window_hwnd)?;
+                                if let Err(error) = border.set_position(&rect, focused_window_hwnd) {
+                                    tracing::debug!(
+                                        "border: failed to position container border for {focused_window_hwnd}: {error}"
+                                    );
+                                    let _ = remove_border(&c.id, &mut borders, &mut windows_borders);
+                                    continue 'containers;
+                                }
                                 step("invalidating a border");
                                 border.invalidate();
                                 step("handling the notification");
@@ -965,7 +1006,17 @@ fn handle_floating_borders(
             );
             border.window_rect
         } else {
-            WindowsApi::window_rect(window.hwnd)?
+            match WindowsApi::window_rect(window.hwnd) {
+                Ok(rect) => rect,
+                Err(error) => {
+                    tracing::debug!(
+                        "border: failed to read rect for floating {}: {error}",
+                        window.hwnd
+                    );
+                    let _ = remove_border(&id, borders, windows_borders);
+                    continue;
+                }
+            }
         };
         border.window_rect = rect;
 
@@ -982,7 +1033,14 @@ fn handle_floating_borders(
                 // thread mid-render holding a reference to it.
                 border.request_brush_update();
             }
-            border.set_position(&rect, window.hwnd)?;
+            if let Err(error) = border.set_position(&rect, window.hwnd) {
+                tracing::debug!(
+                    "border: failed to position floating border for {}: {error}",
+                    window.hwnd
+                );
+                let _ = remove_border(&id, borders, windows_borders);
+                continue;
+            }
             border.invalidate();
         }
 
@@ -1057,8 +1115,11 @@ fn remove_border(
 fn destroy_border(border: Box<Border>) -> color_eyre::Result<()> {
     let raw_pointer = Box::into_raw(border);
     unsafe {
-        // Now safe to destroy window
-        (*raw_pointer).destroy()?;
+        // Now safe to destroy window; ignore already-destroyed/invalid HWND errors
+        // so stale handles never abort the notification loop.
+        if let Err(error) = (*raw_pointer).destroy() {
+            tracing::debug!("border: destroy returned error (ignored): {error}");
+        }
     }
     Ok(())
 }

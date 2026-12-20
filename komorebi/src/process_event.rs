@@ -293,6 +293,7 @@ impl WindowManager {
         self.enforce_workspace_rules()?;
 
         if matches!(event, WindowManagerEvent::MouseCapture(..)) {
+            self.update_known_hwnds();
             tracing::trace!(
                 "only reaping orphans and enforcing workspace rules for mouse capture event"
             );
@@ -305,6 +306,8 @@ impl WindowManager {
                 self.has_pending_raise_op = false;
             }
             WindowManagerEvent::Destroy(_, window) | WindowManagerEvent::Unmanage(window) => {
+                crate::live_resize::on_window_destroyed(window.hwnd);
+
                 if self.focused_workspace()?.contains_window(window.hwnd) {
                     self.focused_workspace_mut()?.remove_window(window.hwnd)?;
 
@@ -453,6 +456,7 @@ impl WindowManager {
                     }
                     Some(idx) => {
                         if let Some(_window) = workspace.floating_windows().get(idx) {
+                            workspace.floating_windows.focus(idx);
                             workspace.layer = WorkspaceLayer::Floating;
                         }
                     }

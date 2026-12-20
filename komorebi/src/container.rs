@@ -136,9 +136,22 @@ impl Container {
     }
 
     pub fn remove_window_by_idx(&mut self, idx: usize) -> Option<Window> {
-        let window = self.windows_mut().remove(idx);
-        self.focus_window(idx.saturating_sub(1));
-        window
+        let focused_idx = self.focused_window_idx();
+        let window = self.windows_mut().remove(idx)?;
+        let len = self.windows().len();
+
+        let next_focused = if len == 0 {
+            0
+        } else if idx < focused_idx {
+            focused_idx.saturating_sub(1).min(len - 1)
+        } else if idx == focused_idx {
+            idx.min(len - 1)
+        } else {
+            focused_idx.min(len - 1)
+        };
+
+        self.focus_window(next_focused);
+        Some(window)
     }
 
     pub fn remove_focused_window(&mut self) -> Option<Window> {
@@ -310,5 +323,65 @@ mod tests {
 
         assert!(deserialized.locked);
         assert_eq!(deserialized.id, container.id);
+    }
+
+    #[test]
+    fn remove_unfocused_window_after_focused_preserves_focus() {
+        // Reproduces Ext04 tlc.out counterexample (NoUnfocusedFocusSteal):
+        // Stack [1, 2, 3] with window 1 focused; closing unfocused window 3 must keep window 1 focused.
+        let mut container = Container::default();
+        for hwnd in [1, 2, 3] {
+            container.add_window(Window::from(hwnd));
+        }
+        container.focus_window(0);
+        assert_eq!(container.focused_window(), Some(&Window::from(1)));
+
+        let removed = container.remove_window_by_idx(2);
+        assert_eq!(removed, Some(Window::from(3)));
+        assert_eq!(container.focused_window_idx(), 0);
+        assert_eq!(container.focused_window(), Some(&Window::from(1)));
+    }
+
+    #[test]
+    fn remove_unfocused_window_before_focused_preserves_focus() {
+        let mut container = Container::default();
+        for hwnd in [1, 2, 3] {
+            container.add_window(Window::from(hwnd));
+        }
+        assert_eq!(container.focused_window_idx(), 2);
+        assert_eq!(container.focused_window(), Some(&Window::from(3)));
+
+        let removed = container.remove_window_by_idx(0);
+        assert_eq!(removed, Some(Window::from(1)));
+        assert_eq!(container.focused_window_idx(), 1);
+        assert_eq!(container.focused_window(), Some(&Window::from(3)));
+    }
+
+    #[test]
+    fn remove_middle_focused_window_keeps_focus_in_bounds() {
+        let mut container = Container::default();
+        for hwnd in [1, 2, 3] {
+            container.add_window(Window::from(hwnd));
+        }
+        container.focus_window(1);
+
+        let removed = container.remove_window_by_idx(1);
+        assert_eq!(removed, Some(Window::from(2)));
+        assert_eq!(container.focused_window_idx(), 1);
+        assert_eq!(container.focused_window(), Some(&Window::from(3)));
+    }
+
+    #[test]
+    fn remove_out_of_bounds_idx_does_not_change_focus() {
+        let mut container = Container::default();
+        for hwnd in [1, 2] {
+            container.add_window(Window::from(hwnd));
+        }
+        assert_eq!(container.focused_window_idx(), 1);
+
+        let removed = container.remove_window_by_idx(5);
+        assert_eq!(removed, None);
+        assert_eq!(container.focused_window_idx(), 1);
+        assert_eq!(container.focused_window(), Some(&Window::from(2)));
     }
 }
