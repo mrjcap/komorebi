@@ -258,9 +258,8 @@ pub fn slide_in(
 
     let start = shifted(*layout, direction.incoming_offset(clip.right));
 
-    // its border is not to be seen until the window is, so held from here on
-    crate::border_manager::set_held(window.hwnd, true);
-
+    // `GhostDispatcher::slide_in` acquires a `BorderHoldGuard` so the border is
+    // held from here until the window is revealed, cancelled, or dropped.
     let slide = GhostDispatcher::slide_in(
         window.hwnd,
         start,
@@ -380,12 +379,72 @@ impl Registry {
 
 lazy_static! {
     static ref PENDING: Mutex<Registry> = Mutex::new(Registry::default());
+
+    /// Reference counts for windows whose borders are currently held by
+    /// in-flight `SlideIn` dispatchers. Holding the border via
+    /// [`BorderHoldGuard`] guarantees `border_manager::set_held(hwnd, false)`
+    /// is called when the last guard for `hwnd` is released or dropped,
+    /// without an older dropped `SlideIn` prematurely unholding a newer one.
+    static ref BORDER_HOLD_COUNTS: Mutex<HashMap<isize, usize>> = Mutex::new(HashMap::new());
+}
+
+/// RAII guard that keeps `border_manager::set_held(hwnd, true)` active until
+/// explicitly released or dropped.
+pub(crate) struct BorderHoldGuard {
+    hwnd: isize,
+    released: bool,
+}
+
+impl BorderHoldGuard {
+    pub(crate) fn acquire(hwnd: isize) -> Self {
+        let mut counts = BORDER_HOLD_COUNTS.lock();
+        let count = counts.entry(hwnd).or_insert(0);
+        *count += 1;
+        if *count == 1 {
+            crate::border_manager::set_held(hwnd, true);
+        }
+        Self {
+            hwnd,
+            released: false,
+        }
+    }
+
+    pub(crate) fn release(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+
+        let mut counts = BORDER_HOLD_COUNTS.lock();
+        let should_unhold = match counts.get_mut(&self.hwnd) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                false
+            }
+            Some(_) => {
+                counts.remove(&self.hwnd);
+                true
+            }
+            None => true,
+        };
+
+        if should_unhold {
+            crate::border_manager::set_held(self.hwnd, false);
+        }
+    }
+}
+
+impl Drop for BorderHoldGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 /// The window is to slide out of the monitor: hiding it is left to the
 /// animation, which hides it when its ghost is up
 pub fn expect_exit(hwnd: isize) {
     PENDING.lock().expect(hwnd, Pending::Exit, Instant::now());
+    FOCUS_LATER.lock().asked.remove(&hwnd);
 }
 
 /// The window is to slide into the monitor: showing it is left to the
@@ -461,11 +520,15 @@ pub fn take_enter(hwnd: isize) -> Option<(SlideDirection, Rect)> {
     }
 }
 
-/// The animation of a window that slides in is about to show it
-pub fn finish_enter(hwnd: isize) {
-    PENDING.lock().take_if(hwnd, Instant::now(), |pending| {
-        matches!(pending, Pending::Enter { .. } | Pending::Entering)
-    });
+/// The animation of a window that slides in is about to show it: returns
+/// whether the window was still pending entry.
+pub fn finish_enter(hwnd: isize) -> bool {
+    PENDING
+        .lock()
+        .take_if(hwnd, Instant::now(), |pending| {
+            matches!(pending, Pending::Enter { .. } | Pending::Entering)
+        })
+        .is_some()
 }
 
 /// Do now what was left to no animation: hide the windows that were to slide

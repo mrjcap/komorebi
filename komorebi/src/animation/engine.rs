@@ -1,8 +1,13 @@
 use color_eyre::eyre;
 
+use lazy_static::lazy_static;
+use parking_lot::Condvar;
+use parking_lot::Mutex;
 use serde::Deserialize;
 use serde::Serialize;
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
@@ -16,6 +21,100 @@ use super::RenderDispatcher;
 /// An animation notices that it was cancelled once per frame, so waiting much
 /// longer than that only delays the animation that replaces it.
 const CANCEL_POLL_INTERVAL_MS: u64 = 4;
+
+struct KeySlotState {
+    /// Monotonic generation assigned synchronously on the calling thread before
+    /// spawning the worker.
+    latest_gen: u64,
+    /// Generation currently owning `pre_render` or the frame loop for this key.
+    active_gen: Option<u64>,
+}
+
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+lazy_static! {
+    static ref KEY_SLOTS: Mutex<HashMap<String, KeySlotState>> = Mutex::new(HashMap::new());
+    static ref KEY_SLOTS_CHANGED: Condvar = Condvar::new();
+}
+
+fn register_generation(key: &str) -> u64 {
+    let generation = NEXT_GENERATION.fetch_add(1, Ordering::SeqCst);
+    let mut slots = KEY_SLOTS.lock();
+    slots
+        .entry(key.to_string())
+        .and_modify(|state| state.latest_gen = generation)
+        .or_insert(KeySlotState {
+            latest_gen: generation,
+            active_gen: None,
+        });
+    KEY_SLOTS_CHANGED.notify_all();
+    generation
+}
+
+fn is_superseded(key: &str, generation: u64) -> bool {
+    KEY_SLOTS
+        .lock()
+        .get(key)
+        .is_some_and(|state| state.latest_gen > generation)
+}
+
+struct ActiveSlotGuard {
+    key: String,
+    generation: u64,
+}
+
+impl Drop for ActiveSlotGuard {
+    fn drop(&mut self) {
+        let mut slots = KEY_SLOTS.lock();
+        if let Some(state) = slots.get_mut(&self.key)
+            && state.active_gen == Some(self.generation)
+        {
+            state.active_gen = None;
+        }
+        KEY_SLOTS_CHANGED.notify_all();
+    }
+}
+
+fn acquire_slot(key: &str, generation: u64) -> Option<ActiveSlotGuard> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut slots = KEY_SLOTS.lock();
+
+    loop {
+        let state = slots.entry(key.to_string()).or_insert(KeySlotState {
+            latest_gen: generation,
+            active_gen: None,
+        });
+
+        if state.latest_gen > generation {
+            return None;
+        }
+
+        if state.active_gen.is_none() {
+            state.active_gen = Some(generation);
+            return Some(ActiveSlotGuard {
+                key: key.to_string(),
+                generation,
+            });
+        }
+
+        let wait = KEY_SLOTS_CHANGED.wait_until(&mut slots, deadline);
+        if wait.timed_out() {
+            let state = slots.entry(key.to_string()).or_insert(KeySlotState {
+                latest_gen: generation,
+                active_gen: None,
+            });
+            if state.latest_gen > generation {
+                return None;
+            }
+            ANIMATION_MANAGER.lock().end(key);
+            state.active_gen = Some(generation);
+            return Some(ActiveSlotGuard {
+                key: key.to_string(),
+                generation,
+            });
+        }
+    }
+}
 
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -68,7 +167,11 @@ impl AnimationEngine {
         render_dispatcher: impl RenderDispatcher + Send + 'static,
         duration: Duration,
     ) -> eyre::Result<()> {
+        let key = render_dispatcher.get_animation_key();
+        let generation = register_generation(&key);
         let animation = Animation {
+            key,
+            generation,
             dispatcher: Box::new(render_dispatcher),
             duration,
         };
@@ -106,21 +209,22 @@ impl AnimationEngine {
                     .into_iter()
                     .map(|animation| {
                         scope.spawn(move || {
-                            let key = animation.dispatcher.get_animation_key();
-                            if ANIMATION_MANAGER.lock().in_progress(key.as_str()) {
-                                let should_animate = Self::cancel(key.as_str());
-
-                                if !should_animate {
-                                    return None;
-                                }
-                            }
+                            let slot = acquire_slot(&animation.key, animation.generation)?;
 
                             if let Err(error) = animation.dispatcher.pre_render() {
-                                tracing::warn!("animation {key} could not be prepared: {error}");
+                                tracing::warn!(
+                                    "animation {} could not be prepared: {error}",
+                                    animation.key
+                                );
                                 return None;
                             }
 
-                            Some((key, animation))
+                            if is_superseded(&animation.key, animation.generation) {
+                                animation.dispatcher.cleanup_on_cancel();
+                                return None;
+                            }
+
+                            Some((animation, slot))
                         })
                     })
                     .collect::<Vec<_>>()
@@ -130,9 +234,15 @@ impl AnimationEngine {
             });
             let mut pending = pending;
 
-            for (key, _) in &pending {
-                ANIMATION_MANAGER.lock().start(key.as_str());
-            }
+            pending.retain(|(animation, _)| {
+                if is_superseded(&animation.key, animation.generation) {
+                    animation.dispatcher.cleanup_on_cancel();
+                    false
+                } else {
+                    ANIMATION_MANAGER.lock().start(animation.key.as_str());
+                    true
+                }
+            });
 
             let target_frame_time =
                 Duration::from_millis(1000 / ANIMATION_FPS.load(Ordering::Relaxed));
@@ -142,11 +252,15 @@ impl AnimationEngine {
             let mut previous_frame_start: Option<Instant> = None;
 
             while !pending.is_empty() {
-                // check if any animation is cancelled
-                pending.retain(|(key, animation)| {
-                    if ANIMATION_MANAGER.lock().is_cancelled(key.as_str()) {
-                        ANIMATION_MANAGER.lock().cancel(key.as_str());
+                // check if any animation is cancelled or superseded
+                pending.retain(|(animation, _)| {
+                    let cancelled = is_superseded(&animation.key, animation.generation)
+                        || ANIMATION_MANAGER
+                            .lock()
+                            .is_cancelled(animation.key.as_str());
+                    if cancelled {
                         animation.dispatcher.cleanup_on_cancel();
+                        ANIMATION_MANAGER.lock().end(animation.key.as_str());
                         false
                     } else {
                         true
@@ -160,13 +274,13 @@ impl AnimationEngine {
 
                 let mut finished = Vec::new();
                 let mut remaining = Vec::with_capacity(pending.len());
-                for (key, animation) in pending {
+                for (animation, slot) in pending {
                     let progress = elapsed / animation.duration.as_millis() as f64;
                     if progress.is_nan() || progress >= 1.0 {
-                        finished.push((key, animation));
+                        finished.push((animation, slot));
                     } else {
                         animation.dispatcher.render(progress).ok();
-                        remaining.push((key, animation));
+                        remaining.push((animation, slot));
                     }
                 }
                 pending = remaining;
@@ -178,7 +292,7 @@ impl AnimationEngine {
                 // wait for the frame to be presented
                 if pending
                     .iter()
-                    .any(|(_, animation)| animation.dispatcher.paces_with_compositor())
+                    .any(|(animation, _)| animation.dispatcher.paces_with_compositor())
                 {
                     unsafe {
                         let _ = windows::Win32::Graphics::Dwm::DwmFlush();
@@ -202,16 +316,22 @@ impl AnimationEngine {
     /// calling into its window, which can be slow or never come back, and that is not to keep
     /// the others from landing. A batch that is not landed by `LANDING_DEADLINE` is left to the
     /// threads that have not come back, so that what comes after it is not kept waiting.
-    fn finish(animations: Vec<(String, Animation)>) {
-        for (key, _) in &animations {
-            ANIMATION_MANAGER.lock().end(key.as_str());
+    fn finish(animations: Vec<(Animation, ActiveSlotGuard)>) {
+        if animations.is_empty() {
+            return;
+        }
+
+        for (animation, _) in &animations {
+            ANIMATION_MANAGER.lock().end(animation.key.as_str());
         }
 
         let (landed_tx, landed_rx) = std::sync::mpsc::channel();
         let count = animations.len();
-        let keys: Vec<String> = animations.iter().map(|(key, _)| key.clone()).collect();
+        let keys: Vec<String> = animations.iter().map(|(a, _)| a.key.clone()).collect();
 
-        for (key, animation) in animations {
+        for (animation, slot) in animations {
+            drop(slot);
+            let key = animation.key;
             let landed_tx = landed_tx.clone();
 
             std::thread::spawn(move || {
@@ -316,6 +436,8 @@ impl std::fmt::Display for FrameStats {
 }
 
 struct Animation {
+    key: String,
+    generation: u64,
     dispatcher: Box<dyn RenderDispatcher + Send>,
     duration: Duration,
 }
@@ -551,5 +673,174 @@ mod tests {
         let posted = events.iter().position(|e| e == "post replaced").unwrap();
         assert!(cancelled < posted);
         assert_eq!(events.iter().filter(|e| *e == "pre replaced").count(), 2);
+    }
+
+    struct BlockingPreRender {
+        key: &'static str,
+        label: &'static str,
+        events: Arc<Mutex<Vec<String>>>,
+        entered_pre: Arc<std::sync::Barrier>,
+        release_pre: Arc<std::sync::Barrier>,
+    }
+
+    impl RenderDispatcher for BlockingPreRender {
+        fn get_animation_key(&self) -> String {
+            self.key.to_string()
+        }
+
+        fn pre_render(&self) -> eyre::Result<()> {
+            self.events.lock().push(format!("pre {}", self.label));
+            self.entered_pre.wait();
+            self.release_pre.wait();
+            Ok(())
+        }
+
+        fn render(&self, _progress: f64) -> eyre::Result<()> {
+            self.events.lock().push(format!("render {}", self.label));
+            Ok(())
+        }
+
+        fn post_render(&self) -> eyre::Result<()> {
+            self.events.lock().push(format!("post {}", self.label));
+            Ok(())
+        }
+
+        fn cleanup_on_cancel(&self) {
+            self.events.lock().push(format!("cancel {}", self.label));
+        }
+    }
+
+    struct KeyedRecorder {
+        key: &'static str,
+        label: &'static str,
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl RenderDispatcher for KeyedRecorder {
+        fn get_animation_key(&self) -> String {
+            self.key.to_string()
+        }
+
+        fn pre_render(&self) -> eyre::Result<()> {
+            self.events.lock().push(format!("pre {}", self.label));
+            Ok(())
+        }
+
+        fn render(&self, _progress: f64) -> eyre::Result<()> {
+            self.events.lock().push(format!("render {}", self.label));
+            Ok(())
+        }
+
+        fn post_render(&self) -> eyre::Result<()> {
+            self.events.lock().push(format!("post {}", self.label));
+            Ok(())
+        }
+
+        fn cleanup_on_cancel(&self) {
+            self.events.lock().push(format!("cancel {}", self.label));
+        }
+    }
+
+    #[test]
+    fn older_animation_blocked_in_pre_render_cannot_race_or_run_after_newer_one() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let entered_pre = Arc::new(std::sync::Barrier::new(2));
+        let release_pre = Arc::new(std::sync::Barrier::new(2));
+        let key = "engine-test-pre-render-race";
+
+        AnimationEngine::animate(
+            BlockingPreRender {
+                key,
+                label: "old",
+                events: events.clone(),
+                entered_pre: entered_pre.clone(),
+                release_pre: release_pre.clone(),
+            },
+            Duration::from_millis(20),
+        )
+        .unwrap();
+
+        // Wait until `old` is inside `pre_render` (before `ANIMATION_MANAGER.start()`).
+        entered_pre.wait();
+
+        // Now submit `new` for the same key while `old` is still in `pre_render`.
+        AnimationEngine::animate(
+            KeyedRecorder {
+                key,
+                label: "new",
+                events: events.clone(),
+            },
+            Duration::from_millis(20),
+        )
+        .unwrap();
+
+        // Give `new` a moment to attempt to race past `old` if unserialized.
+        std::thread::sleep(Duration::from_millis(40));
+        let new_ran_early = events.lock().iter().any(|e| e == "pre new");
+
+        // Release `old` from `pre_render`.
+        release_pre.wait();
+
+        wait_for(&events, "post new");
+        // Allow any stray `old` landing thread to finish if it wrongly ran.
+        std::thread::sleep(Duration::from_millis(60));
+
+        let recorded = events.lock().clone();
+        assert!(
+            !new_ran_early,
+            "new animation entered pre_render while old was still in pre_render: {recorded:?}"
+        );
+        assert!(
+            !recorded.iter().any(|e| e == "post old"),
+            "superseded old animation must not complete post_render after new started: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn rapid_three_way_switch_drops_middle_generation_and_runs_newest() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let key = "engine-test-three-way-gen";
+
+        // 1st animation runs long enough for 2nd and 3rd to queue behind it.
+        AnimationEngine::animate(
+            KeyedRecorder {
+                key,
+                label: "first",
+                events: events.clone(),
+            },
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        wait_for(&events, "pre first");
+
+        // Submit 2nd (older) then 3rd (newest) back-to-back on the calling thread.
+        AnimationEngine::animate(
+            KeyedRecorder {
+                key,
+                label: "second",
+                events: events.clone(),
+            },
+            Duration::from_millis(20),
+        )
+        .unwrap();
+        AnimationEngine::animate(
+            KeyedRecorder {
+                key,
+                label: "third",
+                events: events.clone(),
+            },
+            Duration::from_millis(20),
+        )
+        .unwrap();
+
+        wait_for(&events, "post third");
+        std::thread::sleep(Duration::from_millis(40));
+
+        let recorded = events.lock().clone();
+        assert!(
+            !recorded.iter().any(|e| e == "pre second" || e == "post second"),
+            "superseded middle generation must never run: {recorded:?}"
+        );
+        assert!(recorded.iter().any(|e| e == "cancel first"));
     }
 }
