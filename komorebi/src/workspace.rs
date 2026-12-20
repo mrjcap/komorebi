@@ -1904,6 +1904,7 @@ impl Workspace {
 
         self.monocle_container = None;
         self.monocle_container_restore_idx = None;
+        self.layer = WorkspaceLayer::Tiling;
         self.sync_preselected_container_idx();
 
         Ok(())
