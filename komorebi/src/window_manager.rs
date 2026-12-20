@@ -936,7 +936,7 @@ impl WindowManager {
             .unwrap_or_default()
         {
             // Moving monocle container
-            if let Some(monocle_idx) = origin_workspace.monocle_container_restore_idx {
+            if origin_workspace.monocle_container_restore_idx.is_some() {
                 let origin_workspace = self
                     .monitors_mut()
                     .get_mut(origin_monitor_idx)
@@ -950,6 +950,7 @@ impl WindowManager {
                     uncloack_amount += 1;
                 }
                 origin_workspace.reintegrate_monocle_container()?;
+                let monocle_idx = origin_workspace.focused_container_idx();
 
                 self.transfer_container(
                     (origin_monitor_idx, origin_workspace_idx, monocle_idx),
@@ -974,13 +975,14 @@ impl WindowManager {
             .unwrap_or_default()
         {
             // Moving maximized_window
-            if let Some(maximized_idx) = origin_workspace.maximized_window_restore_idx {
+            if origin_workspace.maximized_window_restore_idx.is_some() {
                 self.focus_monitor(origin_monitor_idx)?;
                 let origin_monitor = self
                     .focused_monitor_mut()
                     .ok_or_eyre("there is no origin monitor")?;
                 origin_monitor.focus_workspace(origin_workspace_idx)?;
                 self.unmaximize_window()?;
+                let maximized_idx = self.focused_workspace()?.focused_container_idx();
                 self.focus_monitor(target_monitor_idx)?;
                 let target_monitor = self
                     .focused_monitor_mut()
@@ -4636,6 +4638,68 @@ mod tests {
 
             assert_eq!(wm.focused_container_idx().unwrap(), 0);
             assert_eq!(wm.focused_workspace_idx().unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn test_transfer_window_monocle_and_maximized_after_sibling_removed() {
+        for use_maximize in [false, true] {
+            let (mut wm, _context) = setup_window_manager();
+
+            let mut origin_monitor = monitor::new(
+                0,
+                Rect::default(),
+                Rect::default(),
+                "TestMonitor".to_string(),
+                "TestDevice".to_string(),
+                "TestDeviceID".to_string(),
+                Some("TestMonitorID".to_string()),
+            );
+            {
+                let workspace = origin_monitor.focused_workspace_mut().unwrap();
+                for hwnd in [10, 20] {
+                    let mut container = Container::default();
+                    container.windows_mut().push_back(Window::from(hwnd));
+                    workspace.add_container_to_back(container);
+                }
+
+                // Maximize or monocle container 1, then remove sibling container 0
+                workspace.focus_container(1);
+                if use_maximize {
+                    workspace.new_maximized_window().unwrap();
+                } else {
+                    workspace.new_monocle_container().unwrap();
+                }
+                workspace.remove_container_by_idx(0);
+                assert!(workspace.containers().is_empty());
+            }
+            wm.monitors_mut().push_back(origin_monitor);
+
+            let target_monitor = monitor::new(
+                1,
+                Rect::default(),
+                Rect::default(),
+                "TestMonitor2".to_string(),
+                "TestDevice2".to_string(),
+                "TestDeviceID2".to_string(),
+                Some("TestMonitorID2".to_string()),
+            );
+            wm.monitors_mut().push_back(target_monitor);
+
+            // Transferring must use the clamped restored index (0), not stale restore_idx (1)
+            wm.transfer_window((0, 0, 20), (1, 0, 0)).unwrap();
+
+            let origin_ws = wm.monitors()[0].focused_workspace().unwrap();
+            assert!(origin_ws.containers().is_empty());
+            assert!(origin_ws.maximized_window.is_none());
+            assert!(origin_ws.monocle_container.is_none());
+
+            let target_ws = wm.monitors()[1].focused_workspace().unwrap();
+            assert_eq!(target_ws.containers().len(), 1);
+            assert_eq!(
+                target_ws.containers()[0].focused_window(),
+                Some(&Window { hwnd: 20 })
+            );
         }
     }
 
