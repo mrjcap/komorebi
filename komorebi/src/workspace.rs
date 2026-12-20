@@ -782,8 +782,8 @@ impl Workspace {
                     };
 
                     let should_remove_titlebars = REMOVE_TITLEBARS.load(Ordering::SeqCst);
-                    let no_titlebar = NO_TITLEBAR.lock().clone();
-                    let regex_identifiers = REGEX_IDENTIFIERS.lock().clone();
+                    let has_no_titlebar_rules = !NO_TITLEBAR.lock().is_empty();
+                    let mut has_hidden_hwnds = !HIDDEN_HWNDS.lock().is_empty();
 
                     let containers = self.containers_mut();
 
@@ -802,26 +802,36 @@ impl Workspace {
                                 layout.bottom -= total_height;
                             }
 
-                            for window in container.windows() {
-                                if container
-                                    .focused_window()
-                                    .is_some_and(|w| w.hwnd == window.hwnd)
-                                {
-                                    let should_remove_titlebar_for_window = should_act(
-                                        &window.title().unwrap_or_default(),
-                                        &window.exe().unwrap_or_default(),
-                                        &window.class().unwrap_or_default(),
-                                        &window.path().unwrap_or_default(),
-                                        &no_titlebar,
-                                        &regex_identifiers,
-                                    )
-                                    .is_some();
+                            let focused_hwnd = container.focused_window().map(|w| w.hwnd);
 
-                                    if should_remove_titlebars && should_remove_titlebar_for_window
-                                    {
-                                        window.remove_title_bar()?;
-                                    } else if should_remove_titlebar_for_window {
-                                        window.add_title_bar()?;
+                            for window in container.windows() {
+                                if focused_hwnd == Some(window.hwnd) {
+                                    if has_no_titlebar_rules {
+                                        let title = window.title().unwrap_or_default();
+                                        let exe = window.exe().unwrap_or_default();
+                                        let class = window.class().unwrap_or_default();
+                                        let path = window.path().unwrap_or_default();
+                                        let should_remove_titlebar_for_window = {
+                                            let no_titlebar = NO_TITLEBAR.lock();
+                                            let regex_identifiers = REGEX_IDENTIFIERS.lock();
+                                            should_act(
+                                                &title,
+                                                &exe,
+                                                &class,
+                                                &path,
+                                                &no_titlebar,
+                                                &regex_identifiers,
+                                            )
+                                            .is_some()
+                                        };
+
+                                        if should_remove_titlebars
+                                            && should_remove_titlebar_for_window
+                                        {
+                                            window.remove_title_bar()?;
+                                        } else if should_remove_titlebar_for_window {
+                                            window.add_title_bar()?;
+                                        }
                                     }
 
                                     // If a window has been unmaximized via toggle-maximize, this block
@@ -833,12 +843,15 @@ impl Workspace {
                                 if hidden.get(i).copied().unwrap_or_default() {
                                     // it is seen on another monitor wherever it rests here
                                     window.hide();
+                                    has_hidden_hwnds = true;
                                 } else {
-                                    if crate::scrolling::should_restore_when_placed(
-                                        window.hwnd,
-                                        container.focused_window().map(|w| w.hwnd),
-                                        &HIDDEN_HWNDS.lock(),
-                                    ) {
+                                    if has_hidden_hwnds
+                                        && crate::scrolling::should_restore_when_placed(
+                                            window.hwnd,
+                                            focused_hwnd,
+                                            &HIDDEN_HWNDS.lock(),
+                                        )
+                                    {
                                         window.restore();
                                     }
 
@@ -1450,7 +1463,7 @@ impl Workspace {
                     return fallback_idx;
                 };
 
-                let regex_identifiers = REGEX_IDENTIFIERS.lock().clone();
+                let regex_identifiers = REGEX_IDENTIFIERS.lock();
 
                 // BTreeMap iterates in key order
                 for (target, placement_rules) in rules_map {

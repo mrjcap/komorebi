@@ -940,13 +940,16 @@ impl WindowManager {
             let state_modified = initial_state
                 .as_ref()
                 .is_none_or(|initial| initial.has_been_modified(self.as_ref()));
-            notify_subscribers(
-                Notification {
-                    event: NotificationEvent::WindowManager(event),
-                    state: self.as_ref().into(),
-                },
-                state_modified,
-            )?;
+            let notification_event = NotificationEvent::WindowManager(event);
+            if crate::has_subscribers_for_event(&notification_event, state_modified) {
+                notify_subscribers(
+                    Notification {
+                        event: notification_event,
+                        state: self.as_ref().into(),
+                    },
+                    state_modified,
+                )?;
+            }
         }
 
         border_manager::send_notification(Some(event.hwnd()));

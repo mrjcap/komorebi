@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU8;
+use std::sync::atomic::Ordering;
 
 use crate::REGEX_IDENTIFIERS;
 use crate::TRANSPARENCY_BLACKLIST;
@@ -20,6 +21,7 @@ pub static TRANSPARENCY_ENABLED: AtomicBool = AtomicBool::new(false);
 pub static TRANSPARENCY_ALPHA: AtomicU8 = AtomicU8::new(200);
 
 static KNOWN_HWNDS: OnceLock<Mutex<Vec<isize>>> = OnceLock::new();
+static HAS_KNOWN_HWNDS: AtomicBool = AtomicBool::new(false);
 
 pub struct Notification;
 
@@ -43,6 +45,10 @@ fn event_rx() -> Receiver<Notification> {
 }
 
 pub fn send_notification() {
+    if !TRANSPARENCY_ENABLED.load(Ordering::Relaxed) && !HAS_KNOWN_HWNDS.load(Ordering::Relaxed) {
+        return;
+    }
+
     if event_tx().try_send(Notification).is_err() {
         tracing::warn!("channel is full; dropping notification")
     }
@@ -72,8 +78,10 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
     'receiver: for _ in receiver {
         let known_hwnds = KNOWN_HWNDS.get_or_init(|| Mutex::new(Vec::new()));
         if !TRANSPARENCY_ENABLED.load_consume() {
-            for hwnd in known_hwnds.lock().iter() {
-                if let Err(error) = Window::from(*hwnd).opaque() {
+            let drained: Vec<isize> = known_hwnds.lock().drain(..).collect();
+            HAS_KNOWN_HWNDS.store(false, Ordering::Release);
+            for hwnd in drained {
+                if let Err(error) = Window::from(hwnd).opaque() {
                     tracing::error!("failed to make window {hwnd} opaque: {error}")
                 }
             }
@@ -82,6 +90,7 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
         }
 
         known_hwnds.lock().clear();
+        HAS_KNOWN_HWNDS.store(true, Ordering::Release);
 
         // Check the wm state every time we receive a notification
         let state = wm.lock();

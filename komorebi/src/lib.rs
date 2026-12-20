@@ -378,6 +378,42 @@ pub fn has_filtered_subscribers() -> bool {
     })
 }
 
+const fn is_override_notification_event(event: &NotificationEvent) -> bool {
+    matches!(
+        event,
+        NotificationEvent::Socket(SocketMessage::AddSubscriberSocket(_))
+            | NotificationEvent::Socket(SocketMessage::AddSubscriberSocketWithOptions(_, _))
+            | NotificationEvent::Socket(SocketMessage::Theme(_))
+            | NotificationEvent::Socket(SocketMessage::ReloadStaticConfiguration(_))
+            | NotificationEvent::WindowManager(WindowManagerEvent::TitleUpdate(_, _))
+            | NotificationEvent::WindowManager(WindowManagerEvent::Show(_, _))
+            | NotificationEvent::WindowManager(WindowManagerEvent::Uncloak(_, _))
+    )
+}
+
+pub fn has_subscribers_for_event(event: &NotificationEvent, state_has_been_modified: bool) -> bool {
+    let sockets = SUBSCRIPTION_SOCKETS.lock();
+    let pipes = SUBSCRIPTION_PIPES.lock();
+    if !pipes.is_empty() {
+        return true;
+    }
+    if sockets.is_empty() {
+        return false;
+    }
+    let is_override_event = is_override_notification_event(event);
+    if state_has_been_modified || is_override_event {
+        return true;
+    }
+    let options = SUBSCRIPTION_SOCKET_OPTIONS.lock();
+    sockets.keys().any(|socket| {
+        !options
+            .get(socket)
+            .copied()
+            .unwrap_or_default()
+            .filter_state_changes
+    })
+}
+
 pub fn notify_subscribers(
     notification: Notification,
     state_has_been_modified: bool,
@@ -388,16 +424,7 @@ pub fn notify_subscribers(
         return Ok(());
     }
 
-    let is_override_event = matches!(
-        notification.event,
-        NotificationEvent::Socket(SocketMessage::AddSubscriberSocket(_))
-            | NotificationEvent::Socket(SocketMessage::AddSubscriberSocketWithOptions(_, _))
-            | NotificationEvent::Socket(SocketMessage::Theme(_))
-            | NotificationEvent::Socket(SocketMessage::ReloadStaticConfiguration(_))
-            | NotificationEvent::WindowManager(WindowManagerEvent::TitleUpdate(_, _))
-            | NotificationEvent::WindowManager(WindowManagerEvent::Show(_, _))
-            | NotificationEvent::WindowManager(WindowManagerEvent::Uncloak(_, _))
-    );
+    let is_override_event = is_override_notification_event(&notification.event);
 
     let options = SUBSCRIPTION_SOCKET_OPTIONS.lock();
     let any_socket_needs_send = sockets.keys().any(|socket| {
@@ -504,4 +531,121 @@ pub fn load_configuration() -> eyre::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod runtime_perf_tests {
+    use super::*;
+    use crate::container::Container;
+    use crate::monitor::Monitor;
+    use crate::ring::Ring;
+    use crate::state::State;
+    use crate::window::Window;
+    use crate::window_manager::WindowManager;
+    use crate::workspace::Workspace;
+    use std::sync::atomic::Ordering;
+
+    fn build_test_wm() -> (WindowManager, PathBuf) {
+        let (_tx, rx) = crossbeam_channel::unbounded();
+        let mut monitors = Ring::default();
+        let mut mon = Monitor::placeholder();
+        let mut ws = Workspace {
+            name: Some(String::from("main")),
+            ..Default::default()
+        };
+        let mut c = Container::default();
+        c.windows_mut().push_back(Window::from(1001));
+        ws.containers_mut().push_back(c);
+        mon.workspaces_mut().push_back(ws);
+        monitors.elements_mut().push_back(mon);
+
+        let sock_path = std::env::temp_dir().join(format!(
+            "komorebi_runtime_perf_test_{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let command_listener = uds_windows::UnixListener::bind(&sock_path).unwrap();
+
+        let wm = WindowManager {
+            monitors,
+            monitor_usr_idx_map: HashMap::new(),
+            incoming_events: rx,
+            command_listener,
+            is_paused: false,
+            virtual_desktop_id: None,
+            work_area_offset: None,
+            window_management_behaviour: Default::default(),
+            cross_monitor_move_behaviour: Default::default(),
+            cross_boundary_behaviour: Default::default(),
+            unmanaged_window_operation_behaviour: Default::default(),
+            monocle_focus_behaviour: Default::default(),
+            resize_delta: 50,
+            focus_follows_mouse: None,
+            mouse_follows_focus: false,
+            hotwatch: hotwatch::Hotwatch::new().unwrap(),
+            pending_move_op: Arc::new(None),
+            has_pending_raise_op: false,
+            already_moved_window_handles: Default::default(),
+            known_hwnds: HashMap::new(),
+            uncloack_to_ignore: 0,
+        };
+        (wm, sock_path)
+    }
+
+    #[test]
+    fn state_has_been_modified_matches_stripped_state_semantics() {
+        let (mut wm, sock_path) = build_test_wm();
+        let snapshot = State::from(&wm);
+
+        assert!(!snapshot.has_been_modified(&wm));
+
+        // Stripped fields in State::from(&wm) must not trigger false positives
+        wm.monitors.elements_mut()[0].workspaces_mut()[0].preselected_container_idx = Some(0);
+        assert!(!snapshot.has_been_modified(&wm));
+
+        // Tracked field mutations must be detected
+        wm.is_paused = true;
+        assert!(snapshot.has_been_modified(&wm));
+        wm.is_paused = false;
+        assert!(!snapshot.has_been_modified(&wm));
+
+        // Container changes inside a workspace must be detected
+        wm.monitors.elements_mut()[0].workspaces_mut()[0]
+            .containers_mut()
+            .push_back(Container::default());
+        assert!(snapshot.has_been_modified(&wm));
+
+        drop(wm);
+        let _ = std::fs::remove_file(sock_path);
+    }
+
+    #[test]
+    fn disabled_managers_do_not_enqueue_notifications() {
+        let prev_transparency =
+            transparency_manager::TRANSPARENCY_ENABLED.swap(false, Ordering::SeqCst);
+        let prev_stackbar = stackbar_manager::STACKBAR_MODE.swap(StackbarMode::Never);
+        let prev_border = border_manager::BORDER_ENABLED.swap(false, Ordering::SeqCst);
+
+        while transparency_manager::channel().1.try_recv().is_ok() {}
+        while stackbar_manager::channel().1.try_recv().is_ok() {}
+        while border_manager::channel().1.try_recv().is_ok() {}
+
+        transparency_manager::send_notification();
+        stackbar_manager::send_notification();
+        border_manager::send_notification(None);
+
+        let transparency_empty = transparency_manager::channel().1.try_recv().is_err();
+        let stackbar_empty = stackbar_manager::channel().1.try_recv().is_err();
+        let border_empty = border_manager::channel().1.try_recv().is_err();
+        let border_none = border_manager::window_border(1001).is_none();
+
+        transparency_manager::TRANSPARENCY_ENABLED.store(prev_transparency, Ordering::SeqCst);
+        stackbar_manager::STACKBAR_MODE.store(prev_stackbar);
+        border_manager::BORDER_ENABLED.store(prev_border, Ordering::SeqCst);
+
+        assert!(transparency_empty);
+        assert!(stackbar_empty);
+        assert!(border_empty);
+        assert!(border_none);
+    }
 }

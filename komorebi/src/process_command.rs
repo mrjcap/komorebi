@@ -2237,13 +2237,16 @@ if (!(Get-Process komorebi-bar -ErrorAction SilentlyContinue))
             let state_modified = initial_state
                 .as_ref()
                 .is_none_or(|initial| initial.has_been_modified(self.as_ref()));
-            notify_subscribers(
-                Notification {
-                    event: NotificationEvent::Socket(message.clone()),
-                    state: self.as_ref().into(),
-                },
-                state_modified,
-            )?;
+            let notification_event = NotificationEvent::Socket(message.clone());
+            if crate::has_subscribers_for_event(&notification_event, state_modified) {
+                notify_subscribers(
+                    Notification {
+                        event: notification_event,
+                        state: self.as_ref().into(),
+                    },
+                    state_modified,
+                )?;
+            }
         }
 
         if force_update_borders {
