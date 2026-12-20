@@ -1439,9 +1439,9 @@ fn migrate_hiding_behaviour_with(
         }
     }
 
-    if matches!(new_behaviour, HidingBehaviour::Cloak) {
+    if matches!(new_behaviour, HidingBehaviour::Cloak | HidingBehaviour::Hide) {
         apply(HidingMigrationOp::RecordCloaked(hidden_hwnds));
-    } else if matches!(old_behaviour, HidingBehaviour::Cloak) {
+    } else if matches!(old_behaviour, HidingBehaviour::Cloak | HidingBehaviour::Hide) {
         apply(HidingMigrationOp::RecordCloaked(&[]));
     }
 }
@@ -1471,7 +1471,7 @@ mod tests {
         );
 
         assert_eq!(ops, vec!["uncloak:10", "hide:10", "uncloak:20", "hide:20"]);
-        assert_eq!(recorded, vec![Vec::<isize>::new()]);
+        assert_eq!(recorded, vec![vec![10, 20]]);
 
         ops.clear();
         recorded.clear();
