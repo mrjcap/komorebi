@@ -306,10 +306,7 @@ impl WindowManager {
                 self.has_pending_raise_op = false;
             }
             WindowManagerEvent::Destroy(_, window) | WindowManagerEvent::Unmanage(window) => {
-                if crate::live_resize::is_dragging(window.hwnd) {
-                    let _snapping = self.live_resize_end();
-                    crate::live_resize::uncover(true);
-                }
+                crate::live_resize::on_window_destroyed(window.hwnd);
 
                 if self.focused_workspace()?.contains_window(window.hwnd) {
                     self.focused_workspace_mut()?.remove_window(window.hwnd)?;
