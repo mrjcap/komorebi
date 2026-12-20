@@ -1857,6 +1857,18 @@ impl Workspace {
 
         self.monocle_container = Option::from(container);
         self.monocle_container_restore_idx = Option::from(focused_idx);
+        self.layer = WorkspaceLayer::Tiling;
+        self.promotion_swap_container_idx = self.promotion_swap_container_idx.and_then(|swap_idx| {
+            if swap_idx == focused_idx {
+                None
+            } else if swap_idx > focused_idx {
+                Some(swap_idx - 1)
+            } else if swap_idx < self.containers().len() {
+                Some(swap_idx)
+            } else {
+                None
+            }
+        });
         self.focus_previous_container();
         self.sync_preselected_container_idx();
 
@@ -1917,18 +1929,6 @@ impl Workspace {
     pub fn new_maximized_window(&mut self) -> eyre::Result<()> {
         let focused_idx = self.focused_container_idx();
 
-        if matches!(self.layer, WorkspaceLayer::Floating) {
-            let floating_window_idx = self.focused_floating_window_idx();
-            if let Some(window) = self.floating_windows_mut().remove(floating_window_idx) {
-                self.clamp_floating_focus();
-                self.maximized_window = Option::from(window);
-                self.maximized_window_restore_idx = Option::from(focused_idx);
-                window.maximize();
-            }
-
-            return Ok(());
-        }
-
         let monocle_restore_idx = self.monocle_container_restore_idx;
         if let Some(monocle_container) = &mut self.monocle_container {
             let window = monocle_container
@@ -1951,6 +1951,18 @@ impl Workspace {
             return Ok(());
         }
 
+        if matches!(self.layer, WorkspaceLayer::Floating) {
+            let floating_window_idx = self.focused_floating_window_idx();
+            if let Some(window) = self.floating_windows_mut().remove(floating_window_idx) {
+                self.clamp_floating_focus();
+                self.maximized_window = Option::from(window);
+                self.maximized_window_restore_idx = Option::from(focused_idx);
+                window.maximize();
+            }
+
+            return Ok(());
+        }
+
         let container = self
             .focused_container_mut()
             .ok_or_eyre("there is no container")?;
@@ -1967,6 +1979,17 @@ impl Workspace {
             if self.resize_dimensions.get(focused_idx).is_some() {
                 self.resize_dimensions.remove(focused_idx);
             }
+            self.promotion_swap_container_idx = self.promotion_swap_container_idx.and_then(|swap_idx| {
+                if swap_idx == focused_idx {
+                    None
+                } else if swap_idx > focused_idx {
+                    Some(swap_idx - 1)
+                } else if swap_idx < self.containers().len() {
+                    Some(swap_idx)
+                } else {
+                    None
+                }
+            });
         } else {
             container.load_focused_window();
         }
@@ -1979,6 +2002,7 @@ impl Workspace {
         }
 
         self.focus_previous_container();
+        self.sync_preselected_container_idx();
 
         Ok(())
     }
@@ -3387,6 +3411,67 @@ mod tests {
         assert!(
             !survivor_still_hidden,
             "surviving stacked window in monocle was not shown via load_focused_window()"
+        );
+    }
+
+    #[test]
+    fn test_ext05_new_maximized_window_syncs_preselected_container_idx() {
+        let mut ws = Workspace::default();
+        for hwnd in [8101, 8102] {
+            let mut c = Container::default();
+            c.windows_mut().push_back(Window::from(hwnd));
+            ws.add_container_to_back(c);
+        }
+        ws.focus_container(0);
+        ws.preselect_container_idx(1);
+        assert_eq!(ws.preselected_container_idx, Some(1));
+
+        // Remove W2 (idx 2), focus W1 (idx 0), maximize W1 -> PRESELECT shifts from 1 to 0
+        ws.remove_window(8102).unwrap();
+        ws.focus_container(0);
+        ws.new_maximized_window().unwrap();
+
+        assert_eq!(ws.containers().len(), 1);
+        assert!(ws.containers()[0].is_preselect());
+        assert_eq!(ws.preselected_container_idx, Some(0));
+    }
+
+    #[test]
+    fn test_ext06_monocle_resets_layer_and_maximize_prioritizes_monocle_over_floating() {
+        let mut ws = Workspace::default();
+        for hwnd in [8201, 8202] {
+            let mut c = Container::default();
+            c.windows_mut().push_back(Window::from(hwnd));
+            ws.add_container_to_back(c);
+        }
+        ws.focus_container(0);
+        ws.new_floating_window().unwrap();
+        ws.layer = WorkspaceLayer::Floating;
+
+        ws.new_monocle_container().unwrap();
+        assert_eq!(ws.layer, WorkspaceLayer::Tiling);
+
+        ws.new_maximized_window().unwrap();
+        assert_eq!(ws.maximized_window, Some(Window::from(8202)));
+        assert_eq!(ws.floating_windows().len(), 1);
+    }
+
+    #[test]
+    fn test_ext07_new_monocle_container_keeps_promotion_swap_idx_in_bounds() {
+        let mut ws = Workspace::default();
+        for hwnd in [8301, 8302] {
+            let mut c = Container::default();
+            c.windows_mut().push_back(Window::from(hwnd));
+            ws.add_container_to_back(c);
+        }
+        ws.promotion_swap_container_idx = Some(1);
+        ws.focus_container(0);
+        ws.new_monocle_container().unwrap();
+
+        assert_eq!(ws.containers().len(), 1);
+        assert!(
+            ws.promotion_swap_container_idx
+                .is_none_or(|idx| idx < ws.containers().len())
         );
     }
 }

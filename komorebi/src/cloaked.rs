@@ -8,6 +8,7 @@
 use crate::DATA_DIR;
 use crate::WindowsApi;
 use crate::com::SetCloak;
+use crate::window::Window;
 
 use std::path::PathBuf;
 use windows::Win32::Foundation::HWND;
@@ -54,8 +55,8 @@ fn still_cloaked(recorded: Vec<isize>, is_cloaked: impl Fn(isize) -> bool) -> Ve
         .collect()
 }
 
-/// Uncloak the windows that a daemon that did not exit cleanly left cloaked, before the windows
-/// are looked for
+/// Uncloak or restore the windows that a daemon that did not exit cleanly left hidden, before the
+/// windows are looked for
 pub fn uncloak_left_behind() {
     let path = record_path();
     let Ok(contents) = std::fs::read_to_string(&path) else {
@@ -63,12 +64,20 @@ pub fn uncloak_left_behind() {
     };
 
     let left_behind = still_cloaked(parse(&contents), |hwnd| {
-        WindowsApi::is_window(hwnd) && WindowsApi::is_window_cloaked(hwnd).unwrap_or_default()
+        WindowsApi::is_window(hwnd)
+            && (WindowsApi::is_window_cloaked(hwnd).unwrap_or_default()
+                || !Window::from(hwnd).is_visible())
     });
 
     for hwnd in left_behind {
-        tracing::info!("uncloaking {hwnd}, which a previous run left cloaked");
-        SetCloak(HWND(hwnd as *mut core::ffi::c_void), 1, 0);
+        if WindowsApi::is_window_cloaked(hwnd).unwrap_or_default() {
+            tracing::info!("uncloaking {hwnd}, which a previous run left cloaked");
+            SetCloak(HWND(hwnd as *mut core::ffi::c_void), 1, 0);
+        }
+        if !Window::from(hwnd).is_visible() {
+            tracing::info!("restoring {hwnd}, which a previous run left hidden");
+            WindowsApi::restore_window(hwnd);
+        }
     }
 
     let _ = std::fs::remove_file(path);

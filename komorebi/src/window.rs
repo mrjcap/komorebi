@@ -501,7 +501,10 @@ impl Window {
 
         #[allow(deprecated)]
         match *hiding_behaviour {
-            HidingBehaviour::Hide => WindowsApi::hide_window(self.hwnd),
+            HidingBehaviour::Hide => {
+                WindowsApi::hide_window(self.hwnd);
+                cloaked::record(&programmatically_hidden_hwnds);
+            }
             HidingBehaviour::Minimize => WindowsApi::minimize_window(self.hwnd),
             HidingBehaviour::Cloak => {
                 SetCloak(self.hwnd(), 1, 2);
@@ -536,7 +539,11 @@ impl Window {
 
         #[allow(deprecated)]
         match *hiding_behaviour {
-            HidingBehaviour::Hide | HidingBehaviour::Minimize => {
+            HidingBehaviour::Hide => {
+                WindowsApi::restore_window(self.hwnd);
+                cloaked::record(&programmatically_hidden_hwnds);
+            }
+            HidingBehaviour::Minimize => {
                 WindowsApi::restore_window(self.hwnd);
             }
             HidingBehaviour::Cloak => {
