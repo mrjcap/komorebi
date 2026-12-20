@@ -126,7 +126,7 @@ impl WindowManager {
 
         // the workspace that the fingers are on is not the one that is on show any more
         if self.focused_monitor_idx() != pan.monitor_idx
-            || self.focused_workspace_idx()? != pan.workspace_idx
+            || self.focused_workspace_idx().ok() != Some(pan.workspace_idx)
         {
             drop(guard);
             return self.pan_cancel();
@@ -164,14 +164,27 @@ impl WindowManager {
         self.update_focused_workspace(false, false)
     }
 
+    fn restore_orphaned_pan(&mut self, pan: Pan) {
+        if let Some(workspace) = self
+            .monitors_mut()
+            .get_mut(pan.monitor_idx)
+            .and_then(|monitor| monitor.workspaces_mut().get_mut(pan.workspace_idx))
+        {
+            workspace.cancel_scrolling_pan(pan.saved);
+        }
+
+        live_resize::uncover(false);
+    }
+
     fn pan_end(&mut self) -> eyre::Result<()> {
         let Some(pan) = PAN.lock().take() else {
             return Ok(());
         };
 
         if self.focused_monitor_idx() != pan.monitor_idx
-            || self.focused_workspace_idx()? != pan.workspace_idx
+            || self.focused_workspace_idx().ok() != Some(pan.workspace_idx)
         {
+            self.restore_orphaned_pan(pan);
             return Ok(());
         }
 
@@ -198,8 +211,9 @@ impl WindowManager {
         };
 
         if self.focused_monitor_idx() != pan.monitor_idx
-            || self.focused_workspace_idx()? != pan.workspace_idx
+            || self.focused_workspace_idx().ok() != Some(pan.workspace_idx)
         {
+            self.restore_orphaned_pan(pan);
             return Ok(());
         }
 
@@ -432,5 +446,224 @@ mod tests {
 
             assert_eq!(back, gesture, "{json}");
         }
+    }
+
+    fn test_window_manager_with_two_workspaces() -> (WindowManager, std::path::PathBuf) {
+        use crate::container::Container;
+        use crate::core::DefaultLayout;
+        use crate::core::Layout;
+        use crate::core::MoveBehaviour;
+        use crate::core::OperationBehaviour;
+        use crate::core::WindowManagementBehaviour;
+        use crate::monitor;
+        use crate::ring::Ring;
+        use crate::window::Window;
+        use crate::workspace::Workspace;
+        use crossbeam_channel::bounded;
+        use hotwatch::Hotwatch;
+        use std::collections::HashMap;
+        use std::collections::HashSet;
+        use std::sync::Arc;
+        use uds_windows::UnixListener;
+
+        let socket_path = std::env::temp_dir().join(format!(
+            "komorebi-pan-test-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let (_tx, rx) = bounded(1);
+
+        let area = Rect {
+            left: 0,
+            top: 0,
+            right: 1200,
+            bottom: 800,
+        };
+
+        let mut ws0 = Workspace {
+            layout: Layout::Default(DefaultLayout::Scrolling),
+            ..Workspace::default()
+        };
+        ws0.set_scrolling_columns(3);
+        for hwnd in 0x7fff_3001..=0x7fff_3006 {
+            let mut container = Container::default();
+            container.add_window(Window::from(hwnd));
+            let idx = ws0.containers().len();
+            ws0.insert_container_at_idx(idx, container);
+        }
+        ws0.focus_container(0);
+        ws0.layout_scrolling(&area, 0);
+
+        let ws1 = Workspace::default();
+
+        let mut mon = monitor::new(
+            1,
+            area,
+            area,
+            "test-monitor".to_string(),
+            "test-device".to_string(),
+            "test-device-id".to_string(),
+            None,
+        );
+        mon.workspaces_mut().clear();
+        mon.workspaces_mut().push_back(ws0);
+        mon.workspaces_mut().push_back(ws1);
+        mon.workspaces.focus(0);
+
+        let mut monitors = Ring::default();
+        monitors.elements_mut().push_back(mon);
+        monitors.focus(0);
+
+        let wm = WindowManager {
+            monitors,
+            monitor_usr_idx_map: HashMap::new(),
+            incoming_events: rx,
+            command_listener: listener,
+            is_paused: false,
+            work_area_offset: None,
+            resize_delta: 50,
+            window_management_behaviour: WindowManagementBehaviour::default(),
+            cross_monitor_move_behaviour: MoveBehaviour::Swap,
+            cross_boundary_behaviour: crate::core::CrossBoundaryBehaviour::Monitor,
+            monocle_focus_behaviour: crate::core::MonocleFocusBehaviour::default(),
+            unmanaged_window_operation_behaviour: OperationBehaviour::Op,
+            focus_follows_mouse: None,
+            mouse_follows_focus: false,
+            hotwatch: Hotwatch::new().unwrap(),
+            virtual_desktop_id: None,
+            has_pending_raise_op: false,
+            pending_move_op: Arc::new(None),
+            already_moved_window_handles: Arc::new(Mutex::new(HashSet::new())),
+            uncloack_to_ignore: 0,
+            known_hwnds: HashMap::new(),
+        };
+
+        (wm, socket_path)
+    }
+
+    #[test]
+    fn pan_cancel_after_workspace_switch_restores_strip_and_uncovers_covers() {
+        let _guard = live_resize::TEST_LOCK.lock();
+        let (mut wm, socket_path) = test_window_manager_with_two_workspaces();
+        let hwnd = 0x7fff_3001;
+        let area = Rect {
+            left: 0,
+            top: 0,
+            right: 400,
+            bottom: 800,
+        };
+
+        let before_offset = wm.monitors_mut()[0].workspaces_mut()[0]
+            .scrolling_view_offset()
+            .unwrap();
+        let saved = wm.monitors_mut()[0].workspaces_mut()[0]
+            .begin_scrolling_pan()
+            .unwrap();
+        wm.monitors_mut()[0].workspaces_mut()[0].pan_scrolling(-300.0);
+        let mid_pan_offset = wm.monitors_mut()[0].workspaces_mut()[0]
+            .scrolling_view_offset()
+            .unwrap();
+        assert_ne!(mid_pan_offset, before_offset);
+
+        live_resize::begin_steps();
+        live_resize::insert_test_cover(hwnd, area);
+        *PAN.lock() = Some(Pan {
+            monitor_idx: 0,
+            workspace_idx: 0,
+            saved,
+            tracker: SwipeTracker::new(),
+            offset: before_offset,
+            began: Instant::now(),
+            first_t: None,
+        });
+
+        // Switch to workspace 1 mid-pan, then pan_move / pan_cancel fires
+        wm.monitors_mut()[0].workspaces.focus(1);
+        wm.pan_gesture(PanGesture::Move {
+            dx: -1.0,
+            dy: 0.0,
+            t: 16.0,
+        })
+        .unwrap();
+
+        let still_covered = live_resize::is_covered(hwnd);
+        let after_offset = wm.monitors_mut()[0].workspaces_mut()[0]
+            .scrolling_view_offset()
+            .unwrap();
+
+        // Cleanup before asserting
+        PAN.lock().take();
+        live_resize::uncover(false);
+        let _ = std::fs::remove_file(&socket_path);
+
+        assert!(
+            !still_covered,
+            "Ext02/Ext10: COVERS remained orphaned after workspace switch + pan_cancel"
+        );
+        assert!(
+            (after_offset - before_offset).abs() < f64::EPSILON,
+            "Ext02: ws0 strip stayed stuck mid-pan ({after_offset} != {before_offset})"
+        );
+    }
+
+    #[test]
+    fn pan_end_after_workspace_switch_restores_strip_and_uncovers_covers() {
+        let _guard = live_resize::TEST_LOCK.lock();
+        let (mut wm, socket_path) = test_window_manager_with_two_workspaces();
+        let hwnd = 0x7fff_3002;
+        let area = Rect {
+            left: 0,
+            top: 0,
+            right: 400,
+            bottom: 800,
+        };
+
+        let before_offset = wm.monitors_mut()[0].workspaces_mut()[0]
+            .scrolling_view_offset()
+            .unwrap();
+        let saved = wm.monitors_mut()[0].workspaces_mut()[0]
+            .begin_scrolling_pan()
+            .unwrap();
+        wm.monitors_mut()[0].workspaces_mut()[0].pan_scrolling(-300.0);
+
+        live_resize::begin_steps();
+        live_resize::insert_test_cover(hwnd, area);
+        *PAN.lock() = Some(Pan {
+            monitor_idx: 0,
+            workspace_idx: 0,
+            saved,
+            tracker: SwipeTracker::new(),
+            offset: before_offset,
+            began: Instant::now(),
+            first_t: None,
+        });
+
+        // Switch to workspace 1 mid-pan, then fingers lift (PanGesture::End)
+        wm.monitors_mut()[0].workspaces.focus(1);
+        wm.pan_gesture(PanGesture::End).unwrap();
+
+        let still_covered = live_resize::is_covered(hwnd);
+        let after_offset = wm.monitors_mut()[0].workspaces_mut()[0]
+            .scrolling_view_offset()
+            .unwrap();
+
+        // Cleanup before asserting
+        PAN.lock().take();
+        live_resize::uncover(false);
+        let _ = std::fs::remove_file(&socket_path);
+
+        assert!(
+            !still_covered,
+            "Ext02/Ext10: COVERS remained orphaned after workspace switch + pan_end"
+        );
+        assert!(
+            (after_offset - before_offset).abs() < f64::EPSILON,
+            "Ext02: ws0 strip stayed stuck mid-pan ({after_offset} != {before_offset})"
+        );
     }
 }

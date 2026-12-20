@@ -55,6 +55,8 @@ const STEP_INTERVAL: Duration = Duration::from_millis(16);
 pub struct Snapping {
     /// Whether it is for a step of a drag, and not for its end
     paced: bool,
+    /// Which drag or pan generation this guard belongs to
+    generation: usize,
 }
 
 impl Snapping {
@@ -65,7 +67,10 @@ impl Snapping {
     pub fn new(paced: bool) -> Self {
         PACED.store(paced, Ordering::SeqCst);
         STEPPING.store(true, Ordering::SeqCst);
-        Self { paced }
+        Self {
+            paced,
+            generation: GENERATION.load(Ordering::SeqCst),
+        }
     }
 }
 
@@ -77,13 +82,18 @@ impl Drop for Snapping {
         // the end of a drag has laid the workspace out, which is where the windows that
         // were covered are to go: they are sent there, hidden, and shown from where they
         // are not waited for by the window manager
-        if !self.paced
-            && COVERS
-                .lock()
-                .as_ref()
-                .is_some_and(|covers| !covers.is_empty())
-        {
-            std::thread::spawn(|| uncover(true));
+        if !self.paced {
+            let generation = self.generation;
+            let should_uncover = {
+                let covers = COVERS.lock();
+                GENERATION.load(Ordering::SeqCst) == generation
+                    && covers.as_ref().is_some_and(|covers| !covers.is_empty())
+            };
+            if should_uncover {
+                std::thread::spawn(move || {
+                    uncover_for_generation(generation, true);
+                });
+            }
         }
     }
 }
@@ -217,8 +227,8 @@ pub fn sent(hwnd: isize, layout: &Rect) {
 
 /// What a window that is resized by a drag is covered by while it is
 struct Cover {
-    /// A picture of the window
-    ghost: GhostWindow,
+    /// A picture of the window (`None` only in headless unit tests)
+    ghost: Option<GhostWindow>,
     /// Where the picture is
     at: Rect,
     /// Where the picture is when the strip has not been moved, which is not where the window is
@@ -286,7 +296,7 @@ pub fn follow(hwnd: isize, from: &Rect, to: &Rect) -> bool {
                 SetCloak(Window { hwnd }.hwnd(), 1, 2);
 
                 vacant.insert(Cover {
-                    ghost,
+                    ghost: Some(ghost),
                     at: *from,
                     origin: *from,
                     target: *to,
@@ -310,23 +320,25 @@ pub fn follow(hwnd: isize, from: &Rect, to: &Rect) -> bool {
         return true;
     }
 
-    match cover.ghost.update(*to, 255) {
-        Ok(()) => {
-            cover.at = *to;
+    if let Some(ghost) = cover.ghost.as_ref() {
+        match ghost.update(*to, 255) {
+            Ok(()) => {
+                cover.at = *to;
 
-            // the border of a covered window is left to the cover, which is to say that it
-            // is where the picture is: nothing else tells it
-            border_manager::animate_to(hwnd, *to);
+                // the border of a covered window is left to the cover, which is to say that it
+                // is where the picture is: nothing else tells it
+                border_manager::animate_to(hwnd, *to);
 
-            tracing::trace!(
-                "live resize: cover of hwnd {hwnd} to {to:?}: {}",
-                cover.ghost.describe()
-            );
-        }
-        Err(error) => {
-            tracing::debug!(
-                "live resize: the cover of hwnd {hwnd} was not moved to {to:?}: {error}"
-            );
+                tracing::trace!(
+                    "live resize: cover of hwnd {hwnd} to {to:?}: {}",
+                    ghost.describe()
+                );
+            }
+            Err(error) => {
+                tracing::debug!(
+                    "live resize: the cover of hwnd {hwnd} was not moved to {to:?}: {error}"
+                );
+            }
         }
     }
 
@@ -389,7 +401,10 @@ pub fn glide() {
             let rect = glide_frame(from, to, progress.min(1.0));
 
             if let Some(cover) = covers.get_mut(hwnd)
-                && cover.ghost.update(rect, 255).is_ok()
+                && cover
+                    .ghost
+                    .as_ref()
+                    .is_some_and(|ghost| ghost.update(rect, 255).is_ok())
             {
                 cover.at = rect;
                 border_manager::animate_to(*hwnd, rect);
@@ -467,7 +482,7 @@ pub fn cover_all(windows: &[(isize, Rect)]) {
         covers.insert(
             hwnd,
             Cover {
-                ghost,
+                ghost: Some(ghost),
                 at: origin,
                 origin,
                 target: rect,
@@ -499,7 +514,11 @@ pub fn shift_covers(shift: f64) -> bool {
     for (hwnd, cover) in covers.iter_mut() {
         let rect = shifted(&cover.origin, shift);
 
-        if cover.ghost.update(rect, 255).is_ok() {
+        if cover
+            .ghost
+            .as_ref()
+            .is_some_and(|ghost| ghost.update(rect, 255).is_ok())
+        {
             cover.at = rect;
             border_manager::animate_to(*hwnd, rect);
         }
@@ -515,7 +534,26 @@ pub fn shift_covers(shift: f64) -> bool {
 /// were last to go.
 pub fn uncover(show: bool) {
     let covers = COVERS.lock().take().unwrap_or_default();
+    uncover_taken(covers, show);
+}
 
+/// Take the covers away only if `GENERATION` still matches `expected_generation`, checked
+/// atomically under `COVERS.lock()`, so a stale async uncover thread from a previous gesture
+/// cannot steal covers belonging to a newer drag or pan.
+pub(crate) fn uncover_for_generation(expected_generation: usize, show: bool) -> bool {
+    let covers = {
+        let mut guard = COVERS.lock();
+        if GENERATION.load(Ordering::SeqCst) != expected_generation {
+            return false;
+        }
+        guard.take().unwrap_or_default()
+    };
+
+    uncover_taken(covers, show);
+    true
+}
+
+fn uncover_taken(covers: HashMap<isize, Cover>, show: bool) {
     if !show {
         for (hwnd, cover) in covers {
             if WindowsApi::is_window(hwnd) {
@@ -559,7 +597,9 @@ fn reveal(hwnd: isize, cover: Cover) {
 
         if is_still_ours(hwnd) {
             SetCloak(Window { hwnd }.hwnd(), 1, 0);
-            ghost.fade_out(at, None);
+            if let Some(ghost) = ghost.as_ref() {
+                ghost.fade_out(at, None);
+            }
         }
     }
 
@@ -572,13 +612,15 @@ fn is_still_ours(hwnd: isize) -> bool {
 }
 
 /// The picture is gone, and the window, if it is there, has its border back
-fn finish_cover(hwnd: isize, ghost: GhostWindow) {
+fn finish_cover(hwnd: isize, ghost: Option<GhostWindow>) {
     if WindowsApi::is_window(hwnd) && is_still_ours(hwnd) {
         SetCloak(Window { hwnd }.hwnd(), 1, 0);
     }
 
     border_manager::set_ghosted(hwnd, false);
-    let _ = ghost.dispose();
+    if let Some(ghost) = ghost {
+        let _ = ghost.dispose();
+    }
 
     if WindowsApi::is_window(hwnd) {
         border_manager::send_notification(Some(hwnd));
@@ -659,6 +701,55 @@ pub fn let_go(hwnd: isize) {
     if is_dragging(hwnd) {
         DRAGGED.store(0, Ordering::SeqCst);
     }
+}
+
+/// Clean up live-resize state when a window is destroyed or unmanaged mid-drag.
+pub fn on_window_destroyed(hwnd: isize) {
+    let_go(hwnd);
+
+    let was_kept = {
+        let mut kept = KEPT.lock();
+        if kept.as_ref().is_some_and(|kept| kept.hwnd == hwnd) {
+            kept.take();
+            true
+        } else {
+            false
+        }
+    };
+
+    if was_kept {
+        GENERATION.fetch_add(1, Ordering::SeqCst);
+        SENT.lock().take();
+        uncover(false);
+        return;
+    }
+
+    let removed_cover = COVERS
+        .lock()
+        .as_mut()
+        .and_then(|covers| covers.remove(&hwnd));
+    if let Some(cover) = removed_cover {
+        finish_cover(hwnd, cover.ghost);
+    }
+}
+
+#[cfg(test)]
+pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn insert_test_cover(hwnd: isize, rect: Rect) {
+    COVERS
+        .lock()
+        .get_or_insert_with(HashMap::new)
+        .insert(
+            hwnd,
+            Cover {
+                ghost: None,
+                at: rect,
+                origin: rect,
+                target: rect,
+            },
+        );
 }
 
 /// The edges a drag moved, as a window manager is asked to move them: which
@@ -750,9 +841,7 @@ pub fn listen_for_steps(wm: Arc<Mutex<WindowManager>>) {
 
                 // the windows have done what they were going to, if there is
                 // no other drag that the pictures are for
-                if GENERATION.load(Ordering::SeqCst) == generation {
-                    uncover(true);
-                }
+                uncover_for_generation(generation, true);
             }
         });
     }
@@ -1199,6 +1288,7 @@ mod tests {
 
     #[test]
     fn only_the_window_that_has_its_edge_dragged_is_left_alone() {
+        let _guard = TEST_LOCK.lock();
         let_go(DRAGGED.load(Ordering::SeqCst));
         assert!(!is_dragging(0));
         assert!(!is_dragging(7));
@@ -1215,6 +1305,7 @@ mod tests {
 
     #[test]
     fn a_window_that_has_not_got_where_it_was_sent_is_left_for_the_next_step() {
+        let _guard = TEST_LOCK.lock();
         // there is no window with this handle, so it never gets anywhere
         let hwnd = 0x7fff_0001;
         let there = rect(0, 0, 100, 50);
@@ -1322,5 +1413,100 @@ mod tests {
         }
 
         assert!(!is_in_place());
+    }
+
+    #[test]
+    fn stale_snapping_drop_does_not_steal_covers_of_newer_generation() {
+        let _guard = TEST_LOCK.lock();
+        let w2 = 0x7fff_1002;
+        let area = rect(0, 0, 400, 300);
+
+        // Gesture 1 begins and creates an end-of-gesture Snapping guard
+        begin_steps();
+        let stale_snapping = Snapping::new(false);
+
+        // Gesture 2 begins and installs its own active cover BEFORE Gesture 1's
+        // Snapping::drop / async uncover finishes
+        begin_steps();
+        insert_test_cover(w2, area);
+        assert!(is_covered(w2));
+
+        // Gesture 1's Snapping drops now; it must NOT steal Gesture 2's active cover
+        drop(stale_snapping);
+        std::thread::sleep(Duration::from_millis(50));
+
+        let still_covered = is_covered(w2);
+        uncover(false);
+        assert!(
+            still_covered,
+            "stale Snapping::drop stole active covers belonging to a newer gesture"
+        );
+    }
+
+    #[test]
+    fn stale_async_uncover_for_generation_does_not_steal_active_covers() {
+        let _guard = TEST_LOCK.lock();
+        let w2 = 0x7fff_1003;
+        let area = rect(0, 0, 400, 300);
+
+        begin_steps();
+        let stale_gen = GENERATION.load(Ordering::SeqCst);
+
+        // Newer gesture starts and installs active cover before stale thread runs
+        begin_steps();
+        let active_gen = GENERATION.load(Ordering::SeqCst);
+        insert_test_cover(w2, area);
+
+        assert!(!uncover_for_generation(stale_gen, true));
+        assert!(
+            is_covered(w2),
+            "stale uncover_for_generation stole active cover"
+        );
+
+        assert!(uncover_for_generation(active_gen, false));
+        assert!(!is_covered(w2));
+    }
+
+    #[test]
+    fn destroying_dragged_window_mid_drag_clears_covers_and_kept() {
+        let _guard = TEST_LOCK.lock();
+        let w1 = 0x7fff_2001;
+        let w2 = 0x7fff_2002;
+        let area = rect(0, 0, 400, 300);
+
+        begin_steps();
+        taken_hold_of(w1);
+        *KEPT.lock() = Some(Kept {
+            hwnd: w1,
+            monitor_idx: 0,
+            workspace_idx: 0,
+            started_from: area,
+            containers: 2,
+            resize_dimensions: vec![None; 2],
+            latest_layout: vec![area, area],
+            scrolling: None,
+            stepped: true,
+        });
+        insert_test_cover(w2, area);
+        assert!(is_dragging(w1));
+        assert!(is_covered(w2));
+
+        // Ext10_LiveResize DestroyDragged: W1 is destroyed mid-drag without MoveResizeEnd
+        on_window_destroyed(w1);
+
+        let w2_still_covered = is_covered(w2);
+        let kept_still_some = KEPT.lock().is_some();
+        let still_dragging = is_dragging(w1);
+
+        // Cleanup before asserting so global state stays clean on failure
+        *KEPT.lock() = None;
+        uncover(false);
+
+        assert!(!still_dragging, "DRAGGED should be cleared");
+        assert!(!kept_still_some, "KEPT should be cleared on mid-drag destroy");
+        assert!(
+            !w2_still_covered,
+            "neighbour window W2 remained orphaned/cloaked in COVERS after dragged W1 was destroyed"
+        );
     }
 }
