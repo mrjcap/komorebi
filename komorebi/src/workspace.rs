@@ -1127,6 +1127,7 @@ impl Workspace {
         }
 
         self.focus_container(insertion_idx);
+        self.sync_preselected_container_idx();
 
         insertion_idx
     }
@@ -1154,6 +1155,8 @@ impl Workspace {
                 self.promotion_swap_container_idx = None;
             }
         }
+
+        self.sync_preselected_container_idx();
 
         container
     }
@@ -1263,16 +1266,27 @@ impl Workspace {
         container
     }
 
+    fn sync_preselected_container_idx(&mut self) {
+        self.preselected_container_idx = self.containers().iter().position(Container::is_preselect);
+    }
+
     pub fn preselect_container_idx(&mut self, insertion_idx: usize) {
-        self.preselected_container_idx = Some(insertion_idx);
-        self.insert_container_at_idx(insertion_idx, Container::preselect());
+        self.cancel_preselect();
+        let actual_idx = self.insert_container_at_idx(insertion_idx, Container::preselect());
+        self.preselected_container_idx = Some(actual_idx);
     }
 
     pub fn cancel_preselect(&mut self) {
-        if let Some(idx) = self.preselected_container_idx {
-            self.containers_mut().remove_respecting_locks(idx);
-            self.preselected_container_idx = None;
+        if let Some(idx) = self.containers().iter().position(Container::is_preselect) {
+            self.remove_container_by_idx(idx);
+            let len = self.containers().len();
+            if len == 0 {
+                self.focus_container(0);
+            } else if self.focused_container_idx() >= len {
+                self.focus_container(len - 1);
+            }
         }
+        self.preselected_container_idx = None;
     }
 
     pub fn new_idx_for_direction(&self, direction: OperationDirection) -> Option<usize> {
@@ -1380,17 +1394,20 @@ impl Workspace {
     }
 
     pub fn new_container_for_window(&mut self, window: Window) {
-        let next_idx = if let Some(idx) = self.preselected_container_idx {
-            let next = idx;
+        let next_idx = if let Some(idx) = self.containers().iter().position(Container::is_preselect)
+        {
             self.preselected_container_idx = None;
-            self.remove_container_by_idx(next);
-            next
-        } else if self.containers().is_empty() {
-            0
-        } else if let Some(idx) = self.scrolling_insertion_idx() {
+            self.remove_container_by_idx(idx);
             idx
         } else {
-            self.resolve_placement_index(&window)
+            self.preselected_container_idx = None;
+            if self.containers().is_empty() {
+                0
+            } else if let Some(idx) = self.scrolling_insertion_idx() {
+                idx
+            } else {
+                self.resolve_placement_index(&window)
+            }
         };
 
         let mut container = Container::default();
@@ -1817,6 +1834,14 @@ impl Workspace {
     pub fn new_monocle_container(&mut self) -> eyre::Result<()> {
         let focused_idx = self.focused_container_idx();
 
+        if self
+            .containers()
+            .get(focused_idx)
+            .is_some_and(Container::is_preselect)
+        {
+            eyre::bail!("cannot monocle a preselect container");
+        }
+
         // we shouldn't use remove_container_by_idx here because it doesn't make sense for
         // monocle and maximized toggles which take over the whole screen before being reinserted
         // at the same index to respect locked container indexes
@@ -1832,6 +1857,7 @@ impl Workspace {
         self.monocle_container = Option::from(container);
         self.monocle_container_restore_idx = Option::from(focused_idx);
         self.focus_previous_container();
+        self.sync_preselected_container_idx();
 
         self.monocle_container
             .as_mut()
@@ -1865,6 +1891,7 @@ impl Workspace {
 
         self.monocle_container = None;
         self.monocle_container_restore_idx = None;
+        self.sync_preselected_container_idx();
 
         Ok(())
     }
@@ -1984,6 +2011,7 @@ impl Workspace {
         self.maximized_window = None;
         self.maximized_window_restore_idx = None;
         self.layer = WorkspaceLayer::Tiling;
+        self.sync_preselected_container_idx();
 
         Ok(())
     }
@@ -2002,6 +2030,7 @@ impl Workspace {
         }
         self.containers.elements_mut().swap_respecting_locks(i, j);
         self.focus_container(j);
+        self.sync_preselected_container_idx();
     }
 
     fn clamp_floating_focus(&mut self) {
@@ -3244,5 +3273,76 @@ mod tests {
             !max_still_hidden,
             "maximized window remained hidden when monocle_container was also active"
         );
+    }
+
+    #[test]
+    fn test_ext05_preselect_survives_window_removal_without_destroying_live_window() {
+        let mut ws = Workspace::default();
+        for hwnd in [10, 20] {
+            let mut c = Container::default();
+            c.windows_mut().push_back(Window::from(hwnd));
+            ws.add_container_to_back(c);
+        }
+        ws.focus_container(0);
+
+        // Preselect at index 1 -> [W10, PRESELECT, W20], preselected_container_idx = Some(1)
+        ws.preselect_container_idx(1);
+        assert_eq!(ws.preselected_container_idx, Some(1));
+        assert!(ws.containers()[1].is_preselect());
+
+        // Close W10 (index 0) -> [PRESELECT, W20]
+        ws.remove_window(10).unwrap();
+        // preselected_container_idx must now point to 0 (the preselect), NOT stale 1 (W20)
+        assert_eq!(ws.preselected_container_idx, Some(0));
+        assert!(ws.containers()[0].is_preselect());
+
+        // Cancel preselect must remove PRESELECT and preserve W20
+        ws.cancel_preselect();
+        assert_eq!(ws.preselected_container_idx, None);
+        assert_eq!(ws.containers().len(), 1);
+        assert_eq!(ws.containers()[0].focused_window(), Some(&Window::from(20)));
+        assert!(!ws.containers().iter().any(Container::is_preselect));
+    }
+
+    #[test]
+    fn test_ext05_cancel_preselect_clamps_focus_in_bounds() {
+        let mut ws = Workspace::default();
+        for hwnd in [10, 20] {
+            let mut c = Container::default();
+            c.windows_mut().push_back(Window::from(hwnd));
+            ws.add_container_to_back(c);
+        }
+        // Preselect at index 1 -> [W10, PRESELECT, W20]
+        ws.preselect_container_idx(1);
+        // Focus last container (index 2 = W20)
+        ws.focus_container(2);
+        assert_eq!(ws.focused_container_idx(), 2);
+
+        // Cancel preselect -> [W10, W20], len == 2, focus must clamp into bounds (< 2)
+        ws.cancel_preselect();
+        assert_eq!(ws.containers().len(), 2);
+        assert!(
+            ws.focused_container_idx() < ws.containers().len(),
+            "focused_container_idx {} out of bounds for len {}",
+            ws.focused_container_idx(),
+            ws.containers().len()
+        );
+    }
+
+    #[test]
+    fn test_ext05_new_monocle_container_rejects_preselect_slot() {
+        let mut ws = Workspace::default();
+        let mut c = Container::default();
+        c.windows_mut().push_back(Window::from(10));
+        ws.add_container_to_back(c);
+
+        ws.preselect_container_idx(1);
+        assert_eq!(ws.focused_container_idx(), 1);
+        assert!(ws.containers()[1].is_preselect());
+
+        // Attempting to monocle the focused preselect slot must fail and leave monocle None
+        assert!(ws.new_monocle_container().is_err());
+        assert!(ws.monocle_container.is_none());
+        assert!(ws.containers()[1].is_preselect());
     }
 }
