@@ -78,6 +78,8 @@ pub(crate) struct GhostDispatcher {
     /// Whether the source is laid out once it has been shown, and not before: a
     /// window that renders through a swap chain is not laid out while it is hidden
     resize_after_reveal: AtomicBool,
+    /// RAII border hold for `Mode::SlideIn`, released on reveal/cancel or drop.
+    border_hold: Mutex<Option<transition::BorderHoldGuard>>,
 }
 
 impl GhostDispatcher {
@@ -144,6 +146,10 @@ impl GhostDispatcher {
             Mode::SlideIn { .. } => SLIDE_IN_REVEAL_AT,
             Mode::Move | Mode::SlideOut { .. } => ghost::REVEAL_AT,
         };
+        let border_hold = match mode {
+            Mode::SlideIn { .. } => Some(transition::BorderHoldGuard::acquire(hwnd)),
+            Mode::Move | Mode::SlideOut { .. } => None,
+        };
 
         Self {
             mode,
@@ -159,7 +165,12 @@ impl GhostDispatcher {
             revealed: AtomicBool::new(false),
             revealed_at: Mutex::new(revealed_at),
             resize_after_reveal: AtomicBool::new(false),
+            border_hold: Mutex::new(border_hold),
         }
+    }
+
+    fn release_border_hold(&self) {
+        let _ = self.border_hold.lock().take();
     }
 
     /// What nothing of the ghost is to be drawn outside of
@@ -253,6 +264,11 @@ impl GhostDispatcher {
     }
 
     fn pre_render_slide_in(&self, clip: Rect) {
+        if !transition::is_entering(self.hwnd) {
+            self.release_border_hold();
+            return;
+        }
+
         // its border has been held since it was put on this animation
         if self.use_ghost()
             && let Some(picture) = self.picture_of_entering_window()
@@ -450,12 +466,20 @@ impl GhostDispatcher {
     fn show(&self) {
         match self.mode {
             Mode::SlideIn { .. } => {
+                // Release our border hold regardless of whether we still own
+                // the pending entry.
+                self.release_border_hold();
+
+                // Guard against a cancelled or superseded SlideIn resurrecting
+                // a zombie window onto an inactive workspace.
+                if transition::is_exiting(self.hwnd) || !transition::finish_enter(self.hwnd) {
+                    return;
+                }
+
                 // it was hidden by the workspace it is on, which is shown
                 // again as it is, along with its border, which has been held
                 // back because it cannot be cut off at the edge of the monitor
                 // as the ghost is
-                border_manager::set_held(self.hwnd, false);
-                transition::finish_enter(self.hwnd);
                 Window { hwnd: self.hwnd }.restore();
                 border_manager::send_notification(Some(self.hwnd));
 
@@ -475,14 +499,18 @@ impl GhostDispatcher {
     /// Hide the window that is slid out, as its ghost is in its place. It is
     /// left to the animation when the workspace is switched, so it is
     /// taken from there first, or hiding it would be left to the animation.
-    fn hide_exited(&self) {
-        // unless it is on its way back in already, which is not for this to undo
-        if transition::is_entering(self.hwnd) {
-            return;
+    ///
+    /// Returns `true` if this call consumed a pending exit and hid the window.
+    fn hide_exited(&self) -> bool {
+        // Only hide if this window still has an unconsumed pending exit; if it
+        // is already entering or a newer transition superseded this slide-out,
+        // `take_exit` returns `false` and we must not swallow the window.
+        if !transition::take_exit(self.hwnd) {
+            return false;
         }
 
-        transition::take_exit(self.hwnd);
         Window { hwnd: self.hwnd }.hide();
+        true
     }
 
     /// Show a window that is slid into the monitor at once, where it belongs.
@@ -491,6 +519,11 @@ impl GhostDispatcher {
     /// swap chain is shown before it is laid out, and not after: laying one out
     /// while it is hidden is what leaves it blank or drawn off its place.
     fn show_entered_at_once(&self) {
+        if !transition::is_entering(self.hwnd) {
+            self.release_border_hold();
+            return;
+        }
+
         let is_there =
             WindowsApi::window_rect(self.hwnd).is_ok_and(|rect| rect == self.target_rect);
 
@@ -610,10 +643,14 @@ impl RenderDispatcher for GhostDispatcher {
         // over it, and then faded out of the way a little more quickly than
         // it otherwise would be.
         if self.reveals() && !self.revealed.load(Ordering::SeqCst) {
-            tracing::trace!("landing hwnd {}: revealing it", self.hwnd);
-            self.reveal(1.0);
-            tracing::trace!("landing hwnd {}: fading its ghost out", self.hwnd);
-            ghost.fade_out(self.target_rect, self.clip());
+            if matches!(self.mode, Mode::SlideIn { .. }) && !transition::is_entering(self.hwnd) {
+                self.release_border_hold();
+            } else {
+                tracing::trace!("landing hwnd {}: revealing it", self.hwnd);
+                self.reveal(1.0);
+                tracing::trace!("landing hwnd {}: fading its ghost out", self.hwnd);
+                ghost.fade_out(self.target_rect, self.clip());
+            }
         }
 
         // a window that was laid out after it was shown is done being by now, or is
@@ -645,14 +682,11 @@ impl RenderDispatcher for GhostDispatcher {
             }
             Mode::SlideIn { .. } => {
                 let _ = self.finish_resize();
+                self.release_border_hold();
 
                 if self.revealed.swap(true, Ordering::SeqCst) {
                     // it was shown, and is where it is
-                } else if transition::is_exiting(self.hwnd) {
-                    // on its way out again, which is the next to hide it, and
-                    // showing it before that would be seen
-                    border_manager::set_held(self.hwnd, false);
-                } else {
+                } else if transition::is_entering(self.hwnd) {
                     self.show_entered_at_once();
                 }
 
@@ -685,5 +719,146 @@ impl RenderDispatcher for GhostDispatcher {
         self.dispose_ghost();
 
         self.finalise_managers();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn dropped_slide_in_releases_border_hold() {
+        let hwnd = 0x7e57_9001;
+        let clip = rect(0, 0, 1920, 1080);
+
+        let slide = GhostDispatcher::slide_in(
+            hwnd,
+            rect(1920, 0, 800, 600),
+            rect(100, 100, 800, 600),
+            false,
+            clip,
+            AnimationStyle::Linear,
+        );
+        assert!(border_manager::is_held(hwnd));
+
+        // Dropped without running pre_render, post_render, or cleanup_on_cancel
+        // (e.g. superseded during cancel arbitration).
+        drop(slide);
+
+        assert!(
+            !border_manager::is_held(hwnd),
+            "border_manager::HELD leaked when SlideIn GhostDispatcher was dropped"
+        );
+    }
+
+    #[test]
+    fn overlapping_slide_in_guards_keep_border_held_until_last_drops() {
+        let hwnd = 0x7e57_9003;
+        let clip = rect(0, 0, 1920, 1080);
+
+        let older = GhostDispatcher::slide_in(
+            hwnd,
+            rect(1920, 0, 800, 600),
+            rect(100, 100, 800, 600),
+            false,
+            clip,
+            AnimationStyle::Linear,
+        );
+        let newer = GhostDispatcher::slide_in(
+            hwnd,
+            rect(1920, 0, 800, 600),
+            rect(100, 100, 800, 600),
+            false,
+            clip,
+            AnimationStyle::Linear,
+        );
+        assert!(border_manager::is_held(hwnd));
+
+        // Dropping the older SlideIn must not prematurely unhold the newer one.
+        drop(older);
+        assert!(border_manager::is_held(hwnd));
+
+        drop(newer);
+        assert!(!border_manager::is_held(hwnd));
+    }
+
+    #[test]
+    fn hide_exited_only_hides_when_pending_exit_is_consumed() {
+        let hwnd = 0x7e57_9004;
+        let clip = rect(0, 0, 1920, 1080);
+        let slide_out = GhostDispatcher::slide_out(
+            hwnd,
+            rect(100, 100, 800, 600),
+            rect(-800, 100, 800, 600),
+            clip,
+            AnimationStyle::Linear,
+        );
+
+        // No pending exit (e.g. a newer SlideIn already finished): must NOT hide.
+        assert!(!slide_out.hide_exited());
+
+        // Window is entering: must NOT hide and must preserve entering state.
+        transition::expect_enter(hwnd, transition::SlideDirection::FromRight, clip);
+        assert!(!slide_out.hide_exited());
+        assert!(transition::is_entering(hwnd));
+        assert!(transition::finish_enter(hwnd));
+
+        // Pending exit present: hides once, then refuses a stale repeat.
+        transition::expect_exit(hwnd);
+        assert!(slide_out.hide_exited());
+        assert!(!slide_out.hide_exited());
+    }
+
+    #[test]
+    fn superseded_slide_in_show_does_not_restore_when_not_entering() {
+        let hwnd = 0x7e57_9002;
+        let clip = rect(0, 0, 1920, 1080);
+
+        // Window has already been switched away (Pending::Exit), so a stale
+        // SlideIn must not restore or resize it.
+        transition::expect_exit(hwnd);
+
+        let slide = GhostDispatcher::slide_in(
+            hwnd,
+            rect(1920, 0, 800, 600),
+            rect(100, 100, 800, 600),
+            false,
+            clip,
+            AnimationStyle::Linear,
+        );
+        slide.resize_after_reveal.store(true, Ordering::SeqCst);
+
+        slide.show();
+
+        assert!(
+            slide.resize_after_reveal.load(Ordering::SeqCst),
+            "superseded SlideIn::show() must bail out before restoring/resizing"
+        );
+        assert!(!border_manager::is_held(hwnd));
+        assert!(transition::take_exit(hwnd));
+
+        // Even when PENDING is already empty (SlideOut finished), cleanup_on_cancel
+        // must not resurrect a zombie window.
+        let stale = GhostDispatcher::slide_in(
+            hwnd,
+            rect(1920, 0, 800, 600),
+            rect(100, 100, 800, 600),
+            false,
+            clip,
+            AnimationStyle::Linear,
+        );
+        stale.resize_after_reveal.store(true, Ordering::SeqCst);
+        stale.cleanup_on_cancel();
+        assert!(stale.resize_after_reveal.load(Ordering::SeqCst));
+        assert!(!border_manager::is_held(hwnd));
     }
 }
