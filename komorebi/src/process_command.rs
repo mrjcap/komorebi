@@ -23,7 +23,6 @@ use crate::CUSTOM_FFM;
 use crate::DATA_DIR;
 use crate::DISPLAY_INDEX_PREFERENCES;
 use crate::FLOATING_APPLICATIONS;
-use crate::HIDING_BEHAVIOUR;
 use crate::IGNORE_IDENTIFIERS;
 use crate::INITIAL_CONFIGURATION_LOADED;
 use crate::LAYERED_WHITELIST;
@@ -1985,8 +1984,7 @@ if (!(Get-Process komorebi-bar -ErrorAction SilentlyContinue))
                 };
             }
             SocketMessage::WindowHidingBehaviour(behaviour) => {
-                let mut hiding_behaviour = HIDING_BEHAVIOUR.lock();
-                *hiding_behaviour = behaviour;
+                Window::switch_hiding_behaviour(behaviour);
             }
             SocketMessage::ToggleCrossMonitorMoveBehaviour => {
                 match self.cross_monitor_move_behaviour {
