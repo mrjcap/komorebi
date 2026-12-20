@@ -1169,6 +1169,10 @@ impl Workspace {
 
         if self.floating_windows().iter().any(|w| w.hwnd == hwnd) {
             self.floating_windows_mut().retain(|w| w.hwnd != hwnd);
+            self.clamp_floating_focus();
+            if self.floating_windows().is_empty() {
+                self.layer = WorkspaceLayer::Tiling;
+            }
             return Ok(());
         }
 
@@ -1546,6 +1550,8 @@ impl Workspace {
         };
 
         self.floating_windows_mut().push_back(window);
+        self.floating_windows
+            .focus(self.floating_windows().len().saturating_sub(1));
 
         Ok(())
     }
@@ -1881,6 +1887,7 @@ impl Workspace {
         if matches!(self.layer, WorkspaceLayer::Floating) {
             let floating_window_idx = self.focused_floating_window_idx();
             if let Some(window) = self.floating_windows_mut().remove(floating_window_idx) {
+                self.clamp_floating_focus();
                 self.maximized_window = Option::from(window);
                 self.maximized_window_restore_idx = Option::from(focused_idx);
                 window.maximize();
@@ -1971,6 +1978,7 @@ impl Workspace {
 
         self.maximized_window = None;
         self.maximized_window_restore_idx = None;
+        self.layer = WorkspaceLayer::Tiling;
 
         Ok(())
     }
@@ -1991,6 +1999,15 @@ impl Workspace {
         self.focus_container(j);
     }
 
+    fn clamp_floating_focus(&mut self) {
+        let len = self.floating_windows().len();
+        if len == 0 {
+            self.floating_windows.focus(0);
+        } else if self.focused_floating_window_idx() >= len {
+            self.floating_windows.focus(len - 1);
+        }
+    }
+
     pub fn remove_focused_floating_window(&mut self) -> Option<Window> {
         let hwnd = WindowsApi::foreground_window().ok()?;
 
@@ -2005,7 +2022,9 @@ impl Workspace {
             None => None,
             Some(idx) => {
                 if self.floating_windows().get(idx).is_some() {
-                    self.floating_windows_mut().remove(idx)
+                    let removed = self.floating_windows_mut().remove(idx);
+                    self.clamp_floating_focus();
+                    removed
                 } else {
                     None
                 }
@@ -3126,5 +3145,67 @@ mod tests {
         workspace.new_maximized_window().unwrap();
         assert!(workspace.maximized_window.is_none());
         assert!(workspace.maximized_window_restore_idx.is_none());
+    }
+
+    #[test]
+    fn test_ext06_new_floating_window_focuses_newly_floated_and_maximize_clamps() {
+        let mut ws = Workspace::default();
+        for hwnd in [10, 20] {
+            let mut c = Container::default();
+            c.windows_mut().push_back(Window::from(hwnd));
+            ws.add_container_to_back(c);
+        }
+        ws.focus_container(0);
+        ws.new_floating_window().unwrap();
+        assert_eq!(ws.focused_floating_window_idx(), 0);
+
+        ws.new_floating_window().unwrap();
+        assert_eq!(ws.floating_windows().len(), 2);
+        // Newly floated window (20) must be focused
+        assert_eq!(ws.focused_floating_window_idx(), 1);
+
+        ws.layer = WorkspaceLayer::Floating;
+        ws.new_maximized_window().unwrap();
+        assert_eq!(ws.maximized_window, Some(Window::from(20)));
+        assert_eq!(ws.floating_windows().len(), 1);
+        // Focus must clamp back into bounds (0)
+        assert_eq!(ws.focused_floating_window_idx(), 0);
+    }
+
+    #[test]
+    fn test_ext06_remove_floating_window_clamps_focus_and_syncs_layer() {
+        let mut ws = Workspace::default();
+        ws.floating_windows_mut().push_back(Window::from(10));
+        ws.floating_windows_mut().push_back(Window::from(20));
+        ws.floating_windows.focus(1);
+        ws.layer = WorkspaceLayer::Floating;
+
+        // Removing focused last floating window clamps focus to 0
+        ws.remove_window(20).unwrap();
+        assert_eq!(ws.floating_windows().len(), 1);
+        assert_eq!(ws.focused_floating_window_idx(), 0);
+        assert_eq!(ws.layer, WorkspaceLayer::Floating);
+
+        // Removing the final floating window switches layer back to Tiling
+        ws.remove_window(10).unwrap();
+        assert!(ws.floating_windows().is_empty());
+        assert_eq!(ws.focused_floating_window_idx(), 0);
+        assert_eq!(ws.layer, WorkspaceLayer::Tiling);
+    }
+
+    #[test]
+    fn test_ext06_reintegrate_maximized_from_floating_syncs_layer_to_tiling() {
+        let mut ws = Workspace::default();
+        ws.floating_windows_mut().push_back(Window::from(10));
+        ws.floating_windows.focus(0);
+        ws.layer = WorkspaceLayer::Floating;
+
+        ws.new_maximized_window().unwrap();
+        assert_eq!(ws.maximized_window, Some(Window::from(10)));
+
+        ws.reintegrate_maximized_window().unwrap();
+        assert!(ws.maximized_window.is_none());
+        assert_eq!(ws.containers().len(), 1);
+        assert_eq!(ws.layer, WorkspaceLayer::Tiling);
     }
 }

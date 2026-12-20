@@ -453,6 +453,7 @@ impl WindowManager {
                     }
                     Some(idx) => {
                         if let Some(_window) = workspace.floating_windows().get(idx) {
+                            workspace.floating_windows.focus(idx);
                             workspace.layer = WorkspaceLayer::Floating;
                         }
                     }

@@ -3121,12 +3121,15 @@ impl WindowManager {
             }
         }
 
-        if is_floating_window && !force_float {
+        if is_floating_window {
+            if force_float {
+                return Ok(());
+            }
             workspace.layer = WorkspaceLayer::Tiling;
             self.unfloat_window()?;
         } else {
-            workspace.layer = WorkspaceLayer::Floating;
             self.float_window()?;
+            self.focused_workspace_mut()?.layer = WorkspaceLayer::Floating;
         }
 
         self.update_focused_workspace(is_floating_window, true)
@@ -6455,5 +6458,27 @@ mod tests {
         assert_eq!(ws1.resize_dimensions.len(), 1);
         assert_eq!(ws0.containers()[0].focused_window().unwrap().hwnd, 200);
         assert_eq!(ws1.containers()[0].focused_window().unwrap().hwnd, 100);
+    }
+
+    #[test]
+    fn test_ext06_toggle_float_force_float_on_already_floating_is_noop() {
+        let (mut wm, _ctx) = setup_window_manager();
+        let mut m = make_test_monitor(0);
+        let fg_hwnd = WindowsApi::foreground_window().unwrap_or(0);
+        {
+            let ws = m.focused_workspace_mut().unwrap();
+            ws.floating_windows_mut().push_back(Window::from(fg_hwnd));
+            ws.floating_windows.focus(0);
+            ws.layer = WorkspaceLayer::Floating;
+            ws.add_container_to_back(make_container_with_hwnd(fg_hwnd.wrapping_add(100)));
+        }
+        wm.monitors_mut().push_back(m);
+
+        // toggle_float(true) when foreground window is already floating must be a no-op
+        wm.toggle_float(true).unwrap();
+        let ws = wm.focused_workspace().unwrap();
+        assert_eq!(ws.floating_windows().len(), 1);
+        assert_eq!(ws.containers().len(), 1);
+        assert_eq!(ws.layer, WorkspaceLayer::Floating);
     }
 }
