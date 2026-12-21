@@ -680,6 +680,7 @@ where
                     .map(|m| &m.device_id)
                     .cloned()
                     .collect::<Vec<_>>();
+                let post_removal_monitors = snapshot_monitor_identities(wm.monitors());
 
                 // Check for and add any new monitors that may have been plugged in
                 // Monitor and display index preferences get applied in this function
@@ -691,6 +692,15 @@ where
                     tracing::info!(
                         "monitor count mismatch ({post_removal_monitor_count} vs {post_addition_monitor_count}), adding connected monitors",
                     );
+
+                    {
+                        let mut workspace_rules = WORKSPACE_MATCHING_RULES.lock();
+                        reindex_workspace_matching_rules_after_addition(
+                            &mut workspace_rules,
+                            &post_removal_monitors,
+                            wm.monitors(),
+                        );
+                    }
 
                     let known_hwnds = wm.known_hwnds.clone();
                     let offset = wm.work_area_offset;
@@ -1049,6 +1059,48 @@ fn reconcile_workspace_matching_rules(
         rule.monitor_index -= shift;
         true
     });
+}
+
+fn snapshot_monitor_identities<'a>(
+    monitors: impl IntoIterator<Item = &'a Monitor>,
+) -> Vec<(isize, String, String)> {
+    monitors
+        .into_iter()
+        .map(|m| (m.id, m.device_id.clone(), m.name.clone()))
+        .collect()
+}
+
+fn reindex_workspace_matching_rules_after_addition<'a>(
+    workspace_rules: &mut [WorkspaceMatchingRule],
+    post_removal_monitors: &[(isize, String, String)],
+    monitors: impl IntoIterator<Item = &'a Monitor> + Copy,
+) {
+    if post_removal_monitors.is_empty() || workspace_rules.is_empty() {
+        return;
+    }
+
+    let index_map: Vec<Option<usize>> = post_removal_monitors
+        .iter()
+        .map(|(old_id, old_device_id, old_name)| {
+            monitors.into_iter().position(|m| {
+                m.id == *old_id && same_device((&m.device_id, &m.name), (old_device_id, old_name))
+            })
+        })
+        .collect();
+
+    if index_map
+        .iter()
+        .enumerate()
+        .all(|(old_idx, new_idx)| *new_idx == Some(old_idx))
+    {
+        return;
+    }
+
+    for rule in workspace_rules.iter_mut() {
+        if let Some(Some(new_idx)) = index_map.get(rule.monitor_index) {
+            rule.monitor_index = *new_idx;
+        }
+    }
 }
 
 fn needs_reconciliation<'a>(
@@ -1735,5 +1787,128 @@ mod tests {
             needs_reconciliation(&state, &swapped_attached),
             "same monitor count with a swapped display must trigger reconciliation"
         );
+    }
+
+    #[test]
+    fn ext01_workspace_matching_rules_reindexed_after_preferred_monitor_insertion() {
+        use crate::ApplicationIdentifier;
+        use crate::config_generation::IdWithIdentifier;
+        use crate::config_generation::MatchingRule;
+
+        let make_rule = |monitor_index: usize, app: &str, initial_only: bool| {
+            WorkspaceMatchingRule {
+                monitor_index,
+                workspace_index: 0,
+                matching_rule: MatchingRule::Simple(IdWithIdentifier {
+                    kind: ApplicationIdentifier::Exe,
+                    id: app.to_string(),
+                    matching_strategy: None,
+                }),
+                initial_only,
+            }
+        };
+
+        let m0 = display(10, "DISPLAY1", "DEV-0", Some("SERIAL-0"));
+        let m1 = display(20, "DISPLAY2", "DEV-1", Some("SERIAL-1"));
+
+        let mut rules = vec![
+            make_rule(0, "m0.exe", false),
+            make_rule(1, "chrome.exe", false),
+            make_rule(1, "zed.exe", true),
+        ];
+
+        // Monitor 0 disconnects: its rule is dropped and Monitor 1's rules shift 1 -> 0
+        reconcile_workspace_matching_rules(&mut rules, &[0]);
+        let post_removal = [m1.clone()];
+        let snapshot = snapshot_monitor_identities(&post_removal);
+
+        // Monitor 0 reconnects and DISPLAY_INDEX_PREFERENCES inserts it at index 0,
+        // shifting surviving Monitor 1 from index 0 -> index 1
+        let post_addition = [m0, m1];
+        reindex_workspace_matching_rules_after_addition(&mut rules, &snapshot, &post_addition);
+
+        // Cache-restore loop then pushes Monitor 0's cached rule at index 0
+        rules.push(make_rule(0, "m0.exe", false));
+
+        let got: Vec<(usize, bool, String)> = rules
+            .into_iter()
+            .map(|r| {
+                let id = match r.matching_rule {
+                    MatchingRule::Simple(s) => s.id,
+                    MatchingRule::Composite(_) => String::new(),
+                };
+                (r.monitor_index, r.initial_only, id)
+            })
+            .collect();
+
+        assert_eq!(
+            got,
+            vec![
+                (1, false, "chrome.exe".to_string()),
+                (1, true, "zed.exe".to_string()),
+                (0, false, "m0.exe".to_string()),
+            ],
+            "surviving monitor rules must shift back from 0 -> 1 before reconnected monitor 0 pushes its rules"
+        );
+    }
+
+    #[test]
+    fn ext01_workspace_matching_rules_reindexed_multi_monitor_non_cascading() {
+        use crate::ApplicationIdentifier;
+        use crate::config_generation::IdWithIdentifier;
+        use crate::config_generation::MatchingRule;
+
+        let make_rule = |monitor_index: usize, app: &str| WorkspaceMatchingRule {
+            monitor_index,
+            workspace_index: 0,
+            matching_rule: MatchingRule::Simple(IdWithIdentifier {
+                kind: ApplicationIdentifier::Exe,
+                id: app.to_string(),
+                matching_strategy: None,
+            }),
+            initial_only: false,
+        };
+
+        let m0 = display(10, "DISPLAY1", "DEV-0", Some("S0"));
+        let m1 = display(20, "DISPLAY2", "DEV-1", Some("S1"));
+        let m2 = display(30, "DISPLAY3", "DEV-2", Some("S2"));
+
+        let post_removal = [m1.clone(), m2.clone()];
+        let snapshot = snapshot_monitor_identities(&post_removal);
+        let mut rules = vec![make_rule(0, "m1.exe"), make_rule(1, "m2.exe")];
+
+        let post_addition = [m0, m1, m2];
+        reindex_workspace_matching_rules_after_addition(&mut rules, &snapshot, &post_addition);
+
+        assert_eq!(rules[0].monitor_index, 1);
+        assert_eq!(rules[1].monitor_index, 2);
+    }
+
+    #[test]
+    fn ext01_workspace_matching_rules_unchanged_when_new_monitor_appended() {
+        use crate::ApplicationIdentifier;
+        use crate::config_generation::IdWithIdentifier;
+        use crate::config_generation::MatchingRule;
+
+        let m0 = display(10, "DISPLAY1", "DEV-0", Some("S0"));
+        let m1 = display(20, "DISPLAY2", "DEV-1", Some("S1"));
+
+        let post_removal = [m0.clone()];
+        let snapshot = snapshot_monitor_identities(&post_removal);
+        let mut rules = vec![WorkspaceMatchingRule {
+            monitor_index: 0,
+            workspace_index: 0,
+            matching_rule: MatchingRule::Simple(IdWithIdentifier {
+                kind: ApplicationIdentifier::Exe,
+                id: "m0.exe".to_string(),
+                matching_strategy: None,
+            }),
+            initial_only: false,
+        }];
+
+        let post_addition = [m0, m1];
+        reindex_workspace_matching_rules_after_addition(&mut rules, &snapshot, &post_addition);
+
+        assert_eq!(rules[0].monitor_index, 0);
     }
 }
