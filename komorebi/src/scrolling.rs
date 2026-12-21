@@ -328,6 +328,11 @@ impl Workspace {
     /// is not on the closed column stays where it is. This is not what the other layouts do, which
     /// always move focus to the left.
     pub(crate) fn focus_after_scrolling_removal(&mut self, removed: &str) -> bool {
+        if !self.is_scrolling() {
+            return false;
+        }
+
+        let ids = self.scrolling_ids();
         let Some(space) = self.scrolling.as_mut() else {
             return false;
         };
@@ -336,13 +341,25 @@ impl Workspace {
             return false;
         }
 
+        scrolling::tell_of_arrivals(space, &ids);
+        space.reconcile(&ids, None);
+
         // a container is a tile, and the strip says where in reading order the one that has focus
         // is, which is the index of the container
-        if let Some(idx) = space.active_tile_index() {
+        if let Some(idx) = space.active_tile_index()
+            && idx < self.containers().len()
+        {
             self.focus_container(idx);
+            return true;
         }
 
-        true
+        if !self.containers().is_empty() {
+            let clamped = self.focused_container_idx().min(self.containers().len() - 1);
+            self.focus_container(clamped);
+            return true;
+        }
+
+        false
     }
 
     /// Where every container goes in `work_area`, from left to right, with `container_padding`
@@ -744,6 +761,14 @@ impl Workspace {
     /// Focus goes to the nearest column that is fully in view if the focused one is not, and
     /// this tells whether it moved.
     pub(crate) fn end_scrolling_pan(&mut self, velocity: f64) -> bool {
+        if !self.is_scrolling() {
+            if let Some(space) = self.scrolling.as_mut() {
+                let _ = space.pan_end(velocity);
+            }
+            return false;
+        }
+
+        let ids = self.scrolling_ids();
         let Some(space) = self.scrolling.as_mut() else {
             return false;
         };
@@ -752,12 +777,21 @@ impl Workspace {
             return false;
         }
 
-        let focused = space.active_tile_index();
+        scrolling::tell_of_arrivals(space, &ids);
+        space.reconcile(&ids, None);
+
+        let active = space.active_tile_index();
+        let len = self.containers().len();
+        let focused = active.filter(|&idx| idx < len);
         let before = self.focused_container_idx();
 
         match focused {
             Some(idx) if idx != before => {
                 self.focus_container(idx);
+                true
+            }
+            None if len > 0 && before >= len => {
+                self.focus_container(len - 1);
                 true
             }
             _ => false,
@@ -1237,5 +1271,71 @@ mod tests {
 
         workspace.layout_scrolling(&AREA, 0);
         assert_eq!(workspace.scrolling_view_width(), Some(1200));
+    }
+
+    #[test]
+    fn focus_after_scrolling_removal_stays_in_bounds_when_space_has_stale_maximized_container() {
+        // Ext02_ScrollingPan FocusInBounds counterexample:
+        // 1. 3 containers laid out in Scrolling, focus on index 2
+        let mut workspace = workspace(3, 3);
+        workspace.focus_container(2);
+        workspace.layout_scrolling(&AREA, 0);
+
+        // 2. MaximizeWindow removes container 2 from containers without reconciling space
+        workspace.remove_container_by_idx(2);
+        workspace.focus_container(1);
+        assert_eq!(workspace.containers().len(), 2);
+
+        // 3. RemoveWindow removes container 0; focus_after_scrolling_removal must keep focus in bounds
+        let removed_id = workspace.containers()[0].id.clone();
+        workspace.remove_container_by_idx(0);
+        assert_eq!(workspace.containers().len(), 1);
+
+        assert!(workspace.focus_after_scrolling_removal(&removed_id));
+        assert!(
+            workspace.focused_container_idx() < workspace.containers().len(),
+            "focused_idx {} out of bounds for {} container(s)",
+            workspace.focused_container_idx(),
+            workspace.containers().len()
+        );
+    }
+
+    #[test]
+    fn focus_after_scrolling_removal_ignores_stale_space_after_layout_switch() {
+        let mut workspace = workspace(3, 3);
+        workspace.layout_scrolling(&AREA, 0);
+        workspace.layout = Layout::Default(DefaultLayout::BSP);
+
+        let removed_id = workspace.containers()[0].id.clone();
+        workspace.remove_container_by_idx(0);
+
+        assert!(
+            !workspace.focus_after_scrolling_removal(&removed_id),
+            "must not use stale scrolling space when layout is not Scrolling"
+        );
+    }
+
+    #[test]
+    fn end_scrolling_pan_clamps_focus_when_containers_shrank_mid_pan() {
+        let mut workspace = workspace(1, 3);
+        workspace.layout_scrolling(&AREA, 0);
+        workspace.focus_container(0);
+        workspace.layout_scrolling(&AREA, 0);
+
+        assert!(workspace.begin_scrolling_pan().is_some());
+        // Pan two full screens to the left so the strip lands on column index 2
+        workspace.pan_scrolling(-2400.0);
+
+        // Container 2 disappears before pan ends
+        workspace.remove_container_by_idx(2);
+        assert_eq!(workspace.containers().len(), 2);
+
+        let _ = workspace.end_scrolling_pan(0.0);
+        assert!(
+            workspace.focused_container_idx() < workspace.containers().len(),
+            "focused_idx {} out of bounds for {} container(s)",
+            workspace.focused_container_idx(),
+            workspace.containers().len()
+        );
     }
 }

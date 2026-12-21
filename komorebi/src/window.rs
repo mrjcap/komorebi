@@ -501,7 +501,10 @@ impl Window {
 
         #[allow(deprecated)]
         match *hiding_behaviour {
-            HidingBehaviour::Hide => WindowsApi::hide_window(self.hwnd),
+            HidingBehaviour::Hide => {
+                WindowsApi::hide_window(self.hwnd);
+                cloaked::record(&programmatically_hidden_hwnds);
+            }
             HidingBehaviour::Minimize => WindowsApi::minimize_window(self.hwnd),
             HidingBehaviour::Cloak => {
                 SetCloak(self.hwnd(), 1, 2);
@@ -536,7 +539,11 @@ impl Window {
 
         #[allow(deprecated)]
         match *hiding_behaviour {
-            HidingBehaviour::Hide | HidingBehaviour::Minimize => {
+            HidingBehaviour::Hide => {
+                WindowsApi::restore_window(self.hwnd);
+                cloaked::record(&programmatically_hidden_hwnds);
+            }
+            HidingBehaviour::Minimize => {
                 WindowsApi::restore_window(self.hwnd);
             }
             HidingBehaviour::Cloak => {
@@ -564,6 +571,28 @@ impl Window {
         WindowsApi::close_window(self.hwnd)
     }
 
+    pub fn switch_hiding_behaviour(new_behaviour: HidingBehaviour) {
+        let programmatically_hidden_hwnds = HIDDEN_HWNDS.lock();
+        let mut hiding_behaviour = HIDING_BEHAVIOUR.lock();
+        let old_behaviour = *hiding_behaviour;
+
+        migrate_hiding_behaviour_with(
+            old_behaviour,
+            new_behaviour,
+            &programmatically_hidden_hwnds,
+            |op| match op {
+                HidingMigrationOp::Uncloak(hwnd) => SetCloak(Window::from(hwnd).hwnd(), 1, 0),
+                HidingMigrationOp::Cloak(hwnd) => SetCloak(Window::from(hwnd).hwnd(), 1, 2),
+                HidingMigrationOp::Restore(hwnd) => WindowsApi::restore_window(hwnd),
+                HidingMigrationOp::Hide(hwnd) => WindowsApi::hide_window(hwnd),
+                HidingMigrationOp::Minimize(hwnd) => WindowsApi::minimize_window(hwnd),
+                HidingMigrationOp::RecordCloaked(hwnds) => cloaked::record(hwnds),
+            },
+        );
+
+        *hiding_behaviour = new_behaviour;
+    }
+
     pub fn maximize(self) {
         let mut programmatically_hidden_hwnds = HIDDEN_HWNDS.lock();
         if let Some(idx) = programmatically_hidden_hwnds
@@ -571,6 +600,11 @@ impl Window {
             .position(|&hwnd| hwnd == self.hwnd)
         {
             programmatically_hidden_hwnds.remove(idx);
+            let hiding_behaviour = HIDING_BEHAVIOUR.lock();
+            if matches!(*hiding_behaviour, HidingBehaviour::Cloak) {
+                SetCloak(self.hwnd(), 1, 0);
+                cloaked::record(&programmatically_hidden_hwnds);
+            }
         }
 
         WindowsApi::maximize_window(self.hwnd);
@@ -583,6 +617,11 @@ impl Window {
             .position(|&hwnd| hwnd == self.hwnd)
         {
             programmatically_hidden_hwnds.remove(idx);
+            let hiding_behaviour = HIDING_BEHAVIOUR.lock();
+            if matches!(*hiding_behaviour, HidingBehaviour::Cloak) {
+                SetCloak(self.hwnd(), 1, 0);
+                cloaked::record(&programmatically_hidden_hwnds);
+            }
         }
 
         WindowsApi::unmaximize_window(self.hwnd);
@@ -1362,4 +1401,96 @@ pub fn should_act_individual(
     }
 
     should_act
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum HidingMigrationOp<'a> {
+    Uncloak(isize),
+    Cloak(isize),
+    Restore(isize),
+    Hide(isize),
+    Minimize(isize),
+    RecordCloaked(&'a [isize]),
+}
+
+#[allow(deprecated)]
+fn migrate_hiding_behaviour_with(
+    old_behaviour: HidingBehaviour,
+    new_behaviour: HidingBehaviour,
+    hidden_hwnds: &[isize],
+    mut apply: impl FnMut(HidingMigrationOp<'_>),
+) {
+    if old_behaviour == new_behaviour {
+        return;
+    }
+
+    for &hwnd in hidden_hwnds {
+        match old_behaviour {
+            HidingBehaviour::Cloak => apply(HidingMigrationOp::Uncloak(hwnd)),
+            HidingBehaviour::Hide | HidingBehaviour::Minimize => {
+                apply(HidingMigrationOp::Restore(hwnd))
+            }
+        }
+
+        match new_behaviour {
+            HidingBehaviour::Cloak => apply(HidingMigrationOp::Cloak(hwnd)),
+            HidingBehaviour::Hide => apply(HidingMigrationOp::Hide(hwnd)),
+            HidingBehaviour::Minimize => apply(HidingMigrationOp::Minimize(hwnd)),
+        }
+    }
+
+    if matches!(new_behaviour, HidingBehaviour::Cloak | HidingBehaviour::Hide) {
+        apply(HidingMigrationOp::RecordCloaked(hidden_hwnds));
+    } else if matches!(old_behaviour, HidingBehaviour::Cloak | HidingBehaviour::Hide) {
+        apply(HidingMigrationOp::RecordCloaked(&[]));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[allow(deprecated)]
+    fn test_ext03_migrate_hiding_behaviour_cloak_to_hide_and_back() {
+        let mut ops: Vec<String> = Vec::new();
+        let mut recorded: Vec<Vec<isize>> = Vec::new();
+
+        migrate_hiding_behaviour_with(
+            HidingBehaviour::Cloak,
+            HidingBehaviour::Hide,
+            &[10, 20],
+            |op| match op {
+                HidingMigrationOp::Uncloak(h) => ops.push(format!("uncloak:{h}")),
+                HidingMigrationOp::Cloak(h) => ops.push(format!("cloak:{h}")),
+                HidingMigrationOp::Restore(h) => ops.push(format!("restore:{h}")),
+                HidingMigrationOp::Hide(h) => ops.push(format!("hide:{h}")),
+                HidingMigrationOp::Minimize(h) => ops.push(format!("minimize:{h}")),
+                HidingMigrationOp::RecordCloaked(list) => recorded.push(list.to_vec()),
+            },
+        );
+
+        assert_eq!(ops, vec!["uncloak:10", "hide:10", "uncloak:20", "hide:20"]);
+        assert_eq!(recorded, vec![vec![10, 20]]);
+
+        ops.clear();
+        recorded.clear();
+
+        migrate_hiding_behaviour_with(
+            HidingBehaviour::Hide,
+            HidingBehaviour::Cloak,
+            &[10, 20],
+            |op| match op {
+                HidingMigrationOp::Uncloak(h) => ops.push(format!("uncloak:{h}")),
+                HidingMigrationOp::Cloak(h) => ops.push(format!("cloak:{h}")),
+                HidingMigrationOp::Restore(h) => ops.push(format!("restore:{h}")),
+                HidingMigrationOp::Hide(h) => ops.push(format!("hide:{h}")),
+                HidingMigrationOp::Minimize(h) => ops.push(format!("minimize:{h}")),
+                HidingMigrationOp::RecordCloaked(list) => recorded.push(list.to_vec()),
+            },
+        );
+
+        assert_eq!(ops, vec!["restore:10", "cloak:10", "restore:20", "cloak:20"]);
+        assert_eq!(recorded, vec![vec![10, 20]]);
+    }
 }

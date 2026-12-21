@@ -15,6 +15,7 @@ use crate::monitor::Monitor;
 use crate::monitor_reconciliator::hidden::Hidden;
 use crate::notify_subscribers;
 use crate::state::State;
+use crate::workspace::Workspace;
 use crossbeam_channel::Receiver;
 use crossbeam_channel::Sender;
 use crossbeam_utils::atomic::AtomicConsume;
@@ -103,14 +104,7 @@ pub fn display_change_in_progress(grace_period: std::time::Duration) -> bool {
 
 pub fn insert_in_monitor_cache(serial_or_device_id: &str, monitor: Monitor) {
     let dip = DISPLAY_INDEX_PREFERENCES.read();
-    let mut dip_ids = dip.values();
-    let preferred_id = if dip_ids.any(|id| id.eq(&monitor.device_id)) {
-        monitor.device_id.clone()
-    } else if dip_ids.any(|id| Some(id) == monitor.serial_number_id.as_ref()) {
-        monitor.serial_number_id.clone().unwrap_or_default()
-    } else {
-        serial_or_device_id.to_string()
-    };
+    let preferred_id = preferred_cache_id(&dip, &monitor, serial_or_device_id);
     let mut monitor_cache = MONITOR_CACHE
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock();
@@ -256,19 +250,22 @@ where
     let receiver = event_rx();
 
     'receiver: for notification in receiver {
-        if !ACTIVE.load_consume()
-            && matches!(
-                notification,
-                MonitorNotification::ResumingFromSuspendedState
-                    | MonitorNotification::SessionUnlocked
-            )
-        {
-            tracing::debug!(
-                "reactivating reconciliator - system has resumed from suspended state or session has been unlocked"
-            );
-
-            ACTIVE.store(true, Ordering::SeqCst);
-            border_manager::send_notification(None);
+        match evaluate_active_gate(&ACTIVE, notification) {
+            NotificationAction::Skip => {
+                tracing::debug!(
+                    "reconciliator is paused, ignoring notification: {:?}",
+                    notification
+                );
+                continue 'receiver;
+            }
+            NotificationAction::Process { reactivated } => {
+                if reactivated {
+                    tracing::debug!(
+                        "reactivating reconciliator - system has resumed from suspended state or session has been unlocked"
+                    );
+                    border_manager::send_notification(None);
+                }
+            }
         }
 
         // Keep reference to Arc for potential re-locking
@@ -394,8 +391,8 @@ where
                     }
                 }
 
-                if initial_monitor_count == attached_devices.len() {
-                    tracing::debug!("monitor counts match, reconciliation not required");
+                if !needs_reconciliation(wm.monitors(), &attached_devices) {
+                    tracing::debug!("monitors match, reconciliation not required");
                     drop(wm);
                     continue 'receiver;
                 }
@@ -440,88 +437,103 @@ where
 
                     // If monitors are back, the removal was transient (spurious event)
                     // Still try to restore state since windows might have been minimized
-                    if re_queried_devices.len() >= initial_monitor_count {
-                        tracing::info!(
-                            "monitor removal was transient (spurious event), attempting state restoration. Initial: {}, Re-queried: {}",
-                            initial_monitor_count,
-                            re_queried_devices.len()
-                        );
+                    match classify_removal_verification(
+                        initial_monitor_count,
+                        re_queried_devices.len(),
+                    ) {
+                        RemovalVerificationOutcome::SkipEmpty => {
+                            tracing::debug!(
+                                "no devices found after verification, skipping reconciliation to avoid breaking state"
+                            );
+                            continue 'receiver;
+                        }
+                        RemovalVerificationOutcome::Transient => {
+                            tracing::info!(
+                                "monitor removal was transient (spurious event), attempting state restoration. Initial: {}, Re-queried: {}",
+                                initial_monitor_count,
+                                re_queried_devices.len()
+                            );
 
-                        // Re-acquire locks for state restoration
-                        wm = wm_arc.lock();
+                            // Re-acquire locks for state restoration
+                            wm = wm_arc.lock();
 
-                        // Update Win32 data for all monitors
-                        for monitor in wm.monitors_mut() {
-                            for attached in &re_queried_devices {
-                                if same_display(attached, monitor) {
-                                    monitor.id = attached.id;
-                                    monitor.device = attached.device.clone();
-                                    monitor.device_id = attached.device_id.clone();
-                                    monitor.serial_number_id = attached.serial_number_id.clone();
-                                    monitor.name = attached.name.clone();
-                                    monitor.size = attached.size;
-                                    monitor.work_area_size = attached.work_area_size;
+                            // Update Win32 data for all monitors
+                            for monitor in wm.monitors_mut() {
+                                for attached in &re_queried_devices {
+                                    if same_display(attached, monitor) {
+                                        monitor.id = attached.id;
+                                        monitor.device = attached.device.clone();
+                                        monitor.device_id = attached.device_id.clone();
+                                        monitor.serial_number_id =
+                                            attached.serial_number_id.clone();
+                                        monitor.name = attached.name.clone();
+                                        monitor.size = attached.size;
+                                        monitor.work_area_size = attached.work_area_size;
+                                    }
                                 }
                             }
-                        }
 
-                        // Try to restore windows that might have been minimized
-                        let offset = wm.work_area_offset;
-                        for monitor in wm.monitors_mut() {
-                            let focused_workspace_idx = monitor.focused_workspace_idx();
+                            // Try to restore windows that might have been minimized
+                            let offset = wm.work_area_offset;
+                            for monitor in wm.monitors_mut() {
+                                let focused_workspace_idx = monitor.focused_workspace_idx();
 
-                            for (idx, workspace) in monitor.workspaces_mut().iter_mut().enumerate()
-                            {
-                                let is_focused_workspace = idx == focused_workspace_idx;
+                                for (idx, workspace) in
+                                    monitor.workspaces_mut().iter_mut().enumerate()
+                                {
+                                    let is_focused_workspace = idx == focused_workspace_idx;
 
-                                if is_focused_workspace {
-                                    // Restore containers
-                                    for container in workspace.containers_mut() {
-                                        if let Some(window) = container.focused_window()
+                                    if is_focused_workspace {
+                                        // Restore containers
+                                        for container in workspace.containers_mut() {
+                                            if let Some(window) = container.focused_window()
+                                                && WindowsApi::is_window(window.hwnd)
+                                            {
+                                                tracing::debug!(
+                                                    "restoring window after transient removal: {}",
+                                                    window.hwnd
+                                                );
+                                                WindowsApi::restore_window(window.hwnd);
+                                            } else if let Some(window) = container.focused_window()
+                                            {
+                                                tracing::debug!(
+                                                    "skipping restore of invalid window: {}",
+                                                    window.hwnd
+                                                );
+                                            }
+                                        }
+
+                                        // Restore maximized window
+                                        if let Some(window) = &workspace.maximized_window
                                             && WindowsApi::is_window(window.hwnd)
                                         {
-                                            tracing::debug!(
-                                                "restoring window after transient removal: {}",
-                                                window.hwnd
-                                            );
                                             WindowsApi::restore_window(window.hwnd);
-                                        } else if let Some(window) = container.focused_window() {
-                                            tracing::debug!(
-                                                "skipping restore of invalid window: {}",
-                                                window.hwnd
-                                            );
                                         }
-                                    }
 
-                                    // Restore maximized window
-                                    if let Some(window) = &workspace.maximized_window
-                                        && WindowsApi::is_window(window.hwnd)
-                                    {
-                                        WindowsApi::restore_window(window.hwnd);
-                                    }
-
-                                    // Restore monocle container
-                                    if let Some(container) = &workspace.monocle_container
-                                        && let Some(window) = container.focused_window()
-                                        && WindowsApi::is_window(window.hwnd)
-                                    {
-                                        WindowsApi::restore_window(window.hwnd);
-                                    }
-
-                                    // Restore floating windows
-                                    for window in workspace.floating_windows() {
-                                        if WindowsApi::is_window(window.hwnd) {
+                                        // Restore monocle container
+                                        if let Some(container) = &workspace.monocle_container
+                                            && let Some(window) = container.focused_window()
+                                            && WindowsApi::is_window(window.hwnd)
+                                        {
                                             WindowsApi::restore_window(window.hwnd);
+                                        }
+
+                                        // Restore floating windows
+                                        for window in workspace.floating_windows() {
+                                            if WindowsApi::is_window(window.hwnd) {
+                                                WindowsApi::restore_window(window.hwnd);
+                                            }
                                         }
                                     }
                                 }
+
+                                monitor.update_focused_workspace(offset)?;
                             }
 
-                            monitor.update_focused_workspace(offset)?;
+                            border_manager::send_notification(None);
+                            continue 'receiver;
                         }
-
-                        border_manager::send_notification(None);
-                        continue 'receiver;
+                        RemovalVerificationOutcome::ConfirmRemoval => {}
                     }
 
                     // If monitors are still missing, proceed with actual removal logic
@@ -558,16 +570,13 @@ where
                     attached_devices
                 };
 
-                if initial_monitor_count > attached_devices.len() {
+                // Collect the monitors in our state which aren't among the current attached
+                // displays; these are the monitors that have been removed
+                let newly_removed_displays =
+                    disconnected_monitor_indices(wm.monitors(), &attached_devices);
+
+                if !newly_removed_displays.is_empty() {
                     tracing::info!("removing disconnected monitors");
-
-                    // Windows to remove from `known_hwnds`
-                    let mut windows_to_remove = Vec::new();
-
-                    // Collect the monitors in our state which aren't among the current attached
-                    // displays; these are the monitors that have been removed
-                    let newly_removed_displays =
-                        disconnected_monitor_indices(wm.monitors(), &attached_devices);
 
                     for (m_idx, m) in wm.monitors().iter().enumerate() {
                         if newly_removed_displays.contains(&m_idx) {
@@ -585,7 +594,6 @@ where
                                 {
                                     let focused_window_idx = container.focused_window_idx();
                                     for (w_idx, window) in container.windows().iter().enumerate() {
-                                        windows_to_remove.push(window.hwnd);
                                         if is_focused_workspace
                                             && c_idx == focused_container_idx
                                             && w_idx == focused_window_idx
@@ -600,7 +608,6 @@ where
                                 }
 
                                 if let Some(maximized) = &workspace.maximized_window {
-                                    windows_to_remove.push(maximized.hwnd);
                                     // Minimize the focused window since Windows might try
                                     // to move it to another monitor if it was focused.
                                     if maximized.is_focused() {
@@ -608,21 +615,17 @@ where
                                     }
                                 }
 
-                                if let Some(container) = &workspace.monocle_container {
-                                    for window in container.windows() {
-                                        windows_to_remove.push(window.hwnd);
-                                    }
-                                    if let Some(window) = container.focused_window() {
-                                        // Minimize the focused window since Windows might try
-                                        // to move it to another monitor if it was focused.
-                                        if window.is_focused() {
-                                            window.minimize();
-                                        }
+                                if let Some(container) = &workspace.monocle_container
+                                    && let Some(window) = container.focused_window()
+                                {
+                                    // Minimize the focused window since Windows might try
+                                    // to move it to another monitor if it was focused.
+                                    if window.is_focused() {
+                                        window.minimize();
                                     }
                                 }
 
                                 for window in workspace.floating_windows() {
-                                    windows_to_remove.push(window.hwnd);
                                     // Minimize the focused window since Windows might try
                                     // to move it to another monitor if it was focused.
                                     if window.is_focused() {
@@ -631,51 +634,28 @@ where
                                 }
                             }
 
-                            // Remove any workspace_rules for this specific monitor
-                            let mut workspace_rules = WORKSPACE_MATCHING_RULES.lock();
-                            let mut rules_to_remove = Vec::new();
-                            for (i, rule) in workspace_rules.iter().enumerate().rev() {
-                                if rule.monitor_index == m_idx {
-                                    rules_to_remove.push(i);
-                                }
-                            }
-                            for i in rules_to_remove {
-                                workspace_rules.remove(i);
-                            }
-
                             // Let's add their state to the cache for later, make sure to use what
                             // the user set as preference as the id.
                             let dip = DISPLAY_INDEX_PREFERENCES.read();
-                            let mut dip_ids = dip.values();
-                            let preferred_id = if dip_ids.any(|id| id.eq(&m.device_id)) {
-                                m.device_id.clone()
-                            } else if dip_ids.any(|id| Some(id) == m.serial_number_id.as_ref()) {
-                                m.serial_number_id.clone().unwrap_or_default()
-                            } else {
-                                id
-                            };
+                            let preferred_id = preferred_cache_id(&dip, m, &id);
                             monitor_cache.insert(preferred_id, m.clone());
                         }
                     }
 
-                    // Update known_hwnds
-                    wm.known_hwnds.retain(|i, _| !windows_to_remove.contains(i));
-
-                    if !newly_removed_displays.is_empty() {
-                        // After we have cached them, remove them from our state
-                        let mut m_idx = 0;
-                        wm.monitors_mut().retain(|_| {
-                            let keep = !newly_removed_displays.contains(&m_idx);
-                            m_idx += 1;
-                            keep
-                        });
+                    // Remove any workspace_rules for disconnected monitors and reindex remaining ones
+                    {
+                        let mut workspace_rules = WORKSPACE_MATCHING_RULES.lock();
+                        reconcile_workspace_matching_rules(
+                            &mut workspace_rules,
+                            &newly_removed_displays,
+                        );
                     }
+
+                    finalize_monitor_removal_state(&mut wm, &newly_removed_displays);
+
+                    clamp_focused_monitor_after_removal(&mut wm)?;
 
                     let post_removal_monitor_count = wm.monitors().len();
-                    let focused_monitor_idx = wm.focused_monitor_idx();
-                    if focused_monitor_idx >= post_removal_monitor_count {
-                        wm.focus_monitor(0)?;
-                    }
 
                     let offset = wm.work_area_offset;
 
@@ -700,6 +680,7 @@ where
                     .map(|m| &m.device_id)
                     .cloned()
                     .collect::<Vec<_>>();
+                let post_removal_monitors = snapshot_monitor_identities(wm.monitors());
 
                 // Check for and add any new monitors that may have been plugged in
                 // Monitor and display index preferences get applied in this function
@@ -711,6 +692,15 @@ where
                     tracing::info!(
                         "monitor count mismatch ({post_removal_monitor_count} vs {post_addition_monitor_count}), adding connected monitors",
                     );
+
+                    {
+                        let mut workspace_rules = WORKSPACE_MATCHING_RULES.lock();
+                        reindex_workspace_matching_rules_after_addition(
+                            &mut workspace_rules,
+                            &post_removal_monitors,
+                            wm.monitors(),
+                        );
+                    }
 
                     let known_hwnds = wm.known_hwnds.clone();
                     let offset = wm.work_area_offset;
@@ -813,13 +803,11 @@ where
                                     }
 
                                     // Remove empty containers
-                                    for empty_idx in empty_containers {
-                                        if empty_idx == focused_container_idx {
-                                            workspace.remove_container(empty_idx);
-                                        } else {
-                                            workspace.remove_container_by_idx(empty_idx);
-                                        }
-                                    }
+                                    remove_empty_containers(
+                                        workspace,
+                                        empty_containers,
+                                        focused_container_idx,
+                                    );
 
                                     if let Some(window) = &workspace.maximized_window {
                                         if window.exe().is_err()
@@ -921,6 +909,8 @@ where
                         }
                     }
 
+                    wm.update_known_hwnds();
+
                     // Refocus the previously focused monitor since the code above might
                     // steal the focus away.
                     wm.focus_monitor(focused_monitor_idx)?;
@@ -949,6 +939,176 @@ where
     }
 
     Ok(())
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum NotificationAction {
+    Skip,
+    Process { reactivated: bool },
+}
+
+fn evaluate_active_gate(
+    active: &AtomicBool,
+    notification: MonitorNotification,
+) -> NotificationAction {
+    if !active.load_consume() {
+        if matches!(
+            notification,
+            MonitorNotification::ResumingFromSuspendedState
+                | MonitorNotification::SessionUnlocked
+        ) {
+            active.store(true, Ordering::SeqCst);
+            return NotificationAction::Process { reactivated: true };
+        }
+        return NotificationAction::Skip;
+    }
+
+    NotificationAction::Process { reactivated: false }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum RemovalVerificationOutcome {
+    Transient,
+    SkipEmpty,
+    ConfirmRemoval,
+}
+
+fn classify_removal_verification(
+    initial_monitor_count: usize,
+    re_queried_devices_len: usize,
+) -> RemovalVerificationOutcome {
+    if re_queried_devices_len == 0 {
+        RemovalVerificationOutcome::SkipEmpty
+    } else if re_queried_devices_len >= initial_monitor_count {
+        RemovalVerificationOutcome::Transient
+    } else {
+        RemovalVerificationOutcome::ConfirmRemoval
+    }
+}
+
+fn clamp_focused_monitor_after_removal(wm: &mut WindowManager) -> color_eyre::Result<()> {
+    let post_removal_monitor_count = wm.monitors().len();
+    let focused_monitor_idx = wm.focused_monitor_idx();
+    if post_removal_monitor_count > 0 && focused_monitor_idx >= post_removal_monitor_count {
+        wm.focus_monitor(0)?;
+    }
+
+    Ok(())
+}
+
+fn remove_empty_containers(
+    workspace: &mut Workspace,
+    empty_containers: Vec<usize>,
+    focused_container_idx: usize,
+) {
+    for empty_idx in empty_containers.into_iter().rev() {
+        if empty_idx == focused_container_idx {
+            workspace.remove_container(empty_idx);
+        } else {
+            workspace.remove_container_by_idx(empty_idx);
+        }
+    }
+}
+
+fn finalize_monitor_removal_state(wm: &mut WindowManager, newly_removed_displays: &[usize]) {
+    if !newly_removed_displays.is_empty() {
+        let mut m_idx = 0;
+        wm.monitors_mut().retain(|_| {
+            let keep = !newly_removed_displays.contains(&m_idx);
+            m_idx += 1;
+            keep
+        });
+    }
+
+    wm.update_known_hwnds();
+}
+
+fn preferred_cache_id(
+    dip: &HashMap<usize, String>,
+    monitor: &Monitor,
+    fallback_id: &str,
+) -> String {
+    if dip.values().any(|id| id.eq(&monitor.device_id)) {
+        monitor.device_id.clone()
+    } else if let Some(serial_number_id) = &monitor.serial_number_id
+        && !serial_number_id.is_empty()
+        && dip.values().any(|id| id.eq(serial_number_id))
+    {
+        serial_number_id.clone()
+    } else {
+        fallback_id.to_string()
+    }
+}
+
+fn reconcile_workspace_matching_rules(
+    workspace_rules: &mut Vec<WorkspaceMatchingRule>,
+    removed_monitor_indices: &[usize],
+) {
+    if removed_monitor_indices.is_empty() {
+        return;
+    }
+
+    workspace_rules.retain_mut(|rule| {
+        if removed_monitor_indices.contains(&rule.monitor_index) {
+            return false;
+        }
+        let shift = removed_monitor_indices
+            .iter()
+            .filter(|&&removed_idx| removed_idx < rule.monitor_index)
+            .count();
+        rule.monitor_index -= shift;
+        true
+    });
+}
+
+fn snapshot_monitor_identities<'a>(
+    monitors: impl IntoIterator<Item = &'a Monitor>,
+) -> Vec<(isize, String, String)> {
+    monitors
+        .into_iter()
+        .map(|m| (m.id, m.device_id.clone(), m.name.clone()))
+        .collect()
+}
+
+fn reindex_workspace_matching_rules_after_addition<'a>(
+    workspace_rules: &mut [WorkspaceMatchingRule],
+    post_removal_monitors: &[(isize, String, String)],
+    monitors: impl IntoIterator<Item = &'a Monitor> + Copy,
+) {
+    if post_removal_monitors.is_empty() || workspace_rules.is_empty() {
+        return;
+    }
+
+    let index_map: Vec<Option<usize>> = post_removal_monitors
+        .iter()
+        .map(|(old_id, old_device_id, old_name)| {
+            monitors.into_iter().position(|m| {
+                m.id == *old_id && same_device((&m.device_id, &m.name), (old_device_id, old_name))
+            })
+        })
+        .collect();
+
+    if index_map
+        .iter()
+        .enumerate()
+        .all(|(old_idx, new_idx)| *new_idx == Some(old_idx))
+    {
+        return;
+    }
+
+    for rule in workspace_rules.iter_mut() {
+        if let Some(Some(new_idx)) = index_map.get(rule.monitor_index) {
+            rule.monitor_index = *new_idx;
+        }
+    }
+}
+
+fn needs_reconciliation<'a>(
+    monitors: impl IntoIterator<Item = &'a Monitor, IntoIter: ExactSizeIterator> + Copy,
+    attached_devices: &[Monitor],
+) -> bool {
+    monitors.into_iter().len() != attached_devices.len()
+        || !disconnected_monitor_indices(monitors, attached_devices).is_empty()
 }
 
 /// The device id of a display the OS reports no device path for
@@ -1403,5 +1563,352 @@ mod tests {
         ));
         assert!(same_device(("AAA-1", "DISPLAY1"), ("AAA-1", "DISPLAY7")));
         assert!(!same_device(("AAA-1", "DISPLAY1"), ("BBB-2", "DISPLAY1")));
+    }
+
+    #[test]
+    fn ext01_active_pause_skips_display_change_while_suspended_or_locked() {
+        let active = AtomicBool::new(false);
+
+        assert_eq!(
+            evaluate_active_gate(&active, MonitorNotification::DisplayConnectionChange),
+            NotificationAction::Skip,
+            "DisplayConnectionChange must be skipped while reconciliator is paused"
+        );
+        assert_eq!(
+            evaluate_active_gate(&active, MonitorNotification::WorkAreaChanged),
+            NotificationAction::Skip,
+            "WorkAreaChanged must be skipped while reconciliator is paused"
+        );
+        assert_eq!(
+            evaluate_active_gate(&active, MonitorNotification::ResolutionScalingChanged),
+            NotificationAction::Skip,
+            "ResolutionScalingChanged must be skipped while reconciliator is paused"
+        );
+        assert!(
+            !active.load_consume(),
+            "ACTIVE must remain false until resume or unlock"
+        );
+
+        assert_eq!(
+            evaluate_active_gate(&active, MonitorNotification::SessionUnlocked),
+            NotificationAction::Process { reactivated: true },
+            "SessionUnlocked must reactivate reconciliator"
+        );
+        assert!(active.load_consume(), "ACTIVE must be true after unlock");
+        assert_eq!(
+            evaluate_active_gate(&active, MonitorNotification::DisplayConnectionChange),
+            NotificationAction::Process { reactivated: false },
+            "DisplayConnectionChange must be processed once active"
+        );
+    }
+
+    #[test]
+    fn ext01_zero_monitor_after_verification_skips_reconciliation() {
+        assert_eq!(
+            classify_removal_verification(2, 0),
+            RemovalVerificationOutcome::SkipEmpty,
+            "0 attached devices after 3s verification sleep must skip reconciliation"
+        );
+        assert_eq!(
+            classify_removal_verification(2, 2),
+            RemovalVerificationOutcome::Transient
+        );
+        assert_eq!(
+            classify_removal_verification(2, 1),
+            RemovalVerificationOutcome::ConfirmRemoval
+        );
+    }
+
+    #[test]
+    fn ext01_zero_monitor_focus_clamp_does_not_crash() {
+        let (mut wm, _ctx) = setup_window_manager();
+        assert_eq!(wm.monitors().len(), 0);
+
+        let result = clamp_focused_monitor_after_removal(&mut wm);
+        assert!(
+            result.is_ok(),
+            "clamping focus on 0 monitors must not call focus_monitor(0) and fail: {:?}",
+            result
+        );
+    }
+
+    #[test]
+    fn ext01_cache_restore_empty_containers_preserves_live_container() {
+        use crate::container::Container;
+        use crate::window::Window;
+
+        let mut workspace = Workspace::default();
+        workspace.containers_mut().push_back(Container::default());
+        workspace.containers_mut().push_back(Container::default());
+
+        let mut live_container = Container::default();
+        live_container.windows_mut().push_back(Window::from(42));
+        workspace.containers_mut().push_back(live_container);
+
+        remove_empty_containers(&mut workspace, vec![0, 1], 0);
+
+        assert_eq!(
+            workspace.containers().len(),
+            1,
+            "exactly the 1 live container should remain"
+        );
+        let remaining_hwnds: Vec<isize> = workspace
+            .containers()
+            .iter()
+            .flat_map(|c| c.windows().iter().map(|w| w.hwnd))
+            .collect();
+        assert_eq!(
+            remaining_hwnds,
+            vec![42],
+            "live container window 42 must not be deleted by ascending index shift"
+        );
+    }
+
+    #[test]
+    fn ext01_known_hwnds_reindexed_after_monitor_removal() {
+        use crate::container::Container;
+        use crate::window::Window;
+
+        let (mut wm, _ctx) = setup_window_manager();
+
+        let mut m1 = display(1, "DISPLAY1", "AAA-1", Some("S1"));
+        let mut c1 = Container::default();
+        c1.windows_mut().push_back(Window::from(100));
+        if let Some(ws1) = m1.workspaces_mut().front_mut() {
+            ws1.containers_mut().push_back(c1);
+        }
+
+        let mut m2 = display(2, "DISPLAY2", "BBB-2", Some("S2"));
+        let mut c2 = Container::default();
+        c2.windows_mut().push_back(Window::from(200));
+        if let Some(ws2) = m2.workspaces_mut().front_mut() {
+            ws2.containers_mut().push_back(c2);
+        }
+
+        wm.monitors_mut().push_back(m1);
+        wm.monitors_mut().push_back(m2);
+        wm.update_known_hwnds();
+
+        assert_eq!(wm.known_hwnds.get(&100), Some(&(0, 0)));
+        assert_eq!(wm.known_hwnds.get(&200), Some(&(1, 0)));
+
+        // Remove monitor 0 (DISPLAY1); monitor 1 (DISPLAY2) shifts to index 0
+        finalize_monitor_removal_state(&mut wm, &[0]);
+
+        assert_eq!(wm.monitors().len(), 1);
+        assert!(
+            !wm.known_hwnds.contains_key(&100),
+            "removed monitor window 100 must not remain in known_hwnds"
+        );
+        assert_eq!(
+            wm.known_hwnds.get(&200),
+            Some(&(0, 0)),
+            "surviving monitor window 200 must be reindexed from monitor 1 to monitor 0"
+        );
+    }
+
+    #[test]
+    fn ext01_preferred_cache_id_matches_serial_number_preference() {
+        let mut dip = HashMap::new();
+        dip.insert(0, "SERIAL-42".to_string());
+        dip.insert(1, "OTHER-DEVICE".to_string());
+
+        let m = display(1, "DISPLAY1", "DEV-1", Some("SERIAL-42"));
+        assert_eq!(
+            preferred_cache_id(&dip, &m, "FALLBACK"),
+            "SERIAL-42",
+            "serial_number_id preference must be found even when device_id check misses"
+        );
+    }
+
+    #[test]
+    fn ext01_workspace_matching_rules_reindexed_on_monitor_removal() {
+        use crate::ApplicationIdentifier;
+        use crate::config_generation::IdWithIdentifier;
+        use crate::config_generation::MatchingRule;
+
+        let make_rule = |monitor_index: usize, app: &str| WorkspaceMatchingRule {
+            monitor_index,
+            workspace_index: 0,
+            matching_rule: MatchingRule::Simple(IdWithIdentifier {
+                kind: ApplicationIdentifier::Exe,
+                id: app.to_string(),
+                matching_strategy: None,
+            }),
+            initial_only: false,
+        };
+
+        let mut rules = vec![
+            make_rule(0, "m0.exe"),
+            make_rule(1, "m1.exe"),
+            make_rule(2, "m2.exe"),
+        ];
+
+        reconcile_workspace_matching_rules(&mut rules, &[0]);
+
+        let remaining: Vec<(usize, String)> = rules
+            .into_iter()
+            .map(|r| {
+                let id = match r.matching_rule {
+                    MatchingRule::Simple(id) => id.id,
+                    MatchingRule::Composite(_) => String::new(),
+                };
+                (r.monitor_index, id)
+            })
+            .collect();
+
+        assert_eq!(
+            remaining,
+            vec![(0, "m1.exe".to_string()), (1, "m2.exe".to_string())],
+            "remaining rules must shift monitor_index down after monitor 0 is removed"
+        );
+    }
+
+    #[test]
+    fn ext01_same_count_monitor_swap_requires_reconciliation() {
+        let state = [
+            display(1, "DISPLAY1", "AAA-1", Some("S1")),
+            display(2, "DISPLAY2", "BBB-2", Some("S2")),
+        ];
+        let same_attached = [
+            display(1, "DISPLAY1", "AAA-1", Some("S1")),
+            display(2, "DISPLAY2", "BBB-2", Some("S2")),
+        ];
+        let swapped_attached = [
+            display(1, "DISPLAY1", "AAA-1", Some("S1")),
+            display(3, "DISPLAY3", "CCC-3", Some("S3")),
+        ];
+
+        assert!(
+            !needs_reconciliation(&state, &same_attached),
+            "identical monitors should not require reconciliation"
+        );
+        assert!(
+            needs_reconciliation(&state, &swapped_attached),
+            "same monitor count with a swapped display must trigger reconciliation"
+        );
+    }
+
+    #[test]
+    fn ext01_workspace_matching_rules_reindexed_after_preferred_monitor_insertion() {
+        use crate::ApplicationIdentifier;
+        use crate::config_generation::IdWithIdentifier;
+        use crate::config_generation::MatchingRule;
+
+        let make_rule = |monitor_index: usize, app: &str, initial_only: bool| {
+            WorkspaceMatchingRule {
+                monitor_index,
+                workspace_index: 0,
+                matching_rule: MatchingRule::Simple(IdWithIdentifier {
+                    kind: ApplicationIdentifier::Exe,
+                    id: app.to_string(),
+                    matching_strategy: None,
+                }),
+                initial_only,
+            }
+        };
+
+        let m0 = display(10, "DISPLAY1", "DEV-0", Some("SERIAL-0"));
+        let m1 = display(20, "DISPLAY2", "DEV-1", Some("SERIAL-1"));
+
+        let mut rules = vec![
+            make_rule(0, "m0.exe", false),
+            make_rule(1, "chrome.exe", false),
+            make_rule(1, "zed.exe", true),
+        ];
+
+        // Monitor 0 disconnects: its rule is dropped and Monitor 1's rules shift 1 -> 0
+        reconcile_workspace_matching_rules(&mut rules, &[0]);
+        let post_removal = [m1.clone()];
+        let snapshot = snapshot_monitor_identities(&post_removal);
+
+        // Monitor 0 reconnects and DISPLAY_INDEX_PREFERENCES inserts it at index 0,
+        // shifting surviving Monitor 1 from index 0 -> index 1
+        let post_addition = [m0, m1];
+        reindex_workspace_matching_rules_after_addition(&mut rules, &snapshot, &post_addition);
+
+        // Cache-restore loop then pushes Monitor 0's cached rule at index 0
+        rules.push(make_rule(0, "m0.exe", false));
+
+        let got: Vec<(usize, bool, String)> = rules
+            .into_iter()
+            .map(|r| {
+                let id = match r.matching_rule {
+                    MatchingRule::Simple(s) => s.id,
+                    MatchingRule::Composite(_) => String::new(),
+                };
+                (r.monitor_index, r.initial_only, id)
+            })
+            .collect();
+
+        assert_eq!(
+            got,
+            vec![
+                (1, false, "chrome.exe".to_string()),
+                (1, true, "zed.exe".to_string()),
+                (0, false, "m0.exe".to_string()),
+            ],
+            "surviving monitor rules must shift back from 0 -> 1 before reconnected monitor 0 pushes its rules"
+        );
+    }
+
+    #[test]
+    fn ext01_workspace_matching_rules_reindexed_multi_monitor_non_cascading() {
+        use crate::ApplicationIdentifier;
+        use crate::config_generation::IdWithIdentifier;
+        use crate::config_generation::MatchingRule;
+
+        let make_rule = |monitor_index: usize, app: &str| WorkspaceMatchingRule {
+            monitor_index,
+            workspace_index: 0,
+            matching_rule: MatchingRule::Simple(IdWithIdentifier {
+                kind: ApplicationIdentifier::Exe,
+                id: app.to_string(),
+                matching_strategy: None,
+            }),
+            initial_only: false,
+        };
+
+        let m0 = display(10, "DISPLAY1", "DEV-0", Some("S0"));
+        let m1 = display(20, "DISPLAY2", "DEV-1", Some("S1"));
+        let m2 = display(30, "DISPLAY3", "DEV-2", Some("S2"));
+
+        let post_removal = [m1.clone(), m2.clone()];
+        let snapshot = snapshot_monitor_identities(&post_removal);
+        let mut rules = vec![make_rule(0, "m1.exe"), make_rule(1, "m2.exe")];
+
+        let post_addition = [m0, m1, m2];
+        reindex_workspace_matching_rules_after_addition(&mut rules, &snapshot, &post_addition);
+
+        assert_eq!(rules[0].monitor_index, 1);
+        assert_eq!(rules[1].monitor_index, 2);
+    }
+
+    #[test]
+    fn ext01_workspace_matching_rules_unchanged_when_new_monitor_appended() {
+        use crate::ApplicationIdentifier;
+        use crate::config_generation::IdWithIdentifier;
+        use crate::config_generation::MatchingRule;
+
+        let m0 = display(10, "DISPLAY1", "DEV-0", Some("S0"));
+        let m1 = display(20, "DISPLAY2", "DEV-1", Some("S1"));
+
+        let post_removal = [m0.clone()];
+        let snapshot = snapshot_monitor_identities(&post_removal);
+        let mut rules = vec![WorkspaceMatchingRule {
+            monitor_index: 0,
+            workspace_index: 0,
+            matching_rule: MatchingRule::Simple(IdWithIdentifier {
+                kind: ApplicationIdentifier::Exe,
+                id: "m0.exe".to_string(),
+                matching_strategy: None,
+            }),
+            initial_only: false,
+        }];
+
+        let post_addition = [m0, m1];
+        reindex_workspace_matching_rules_after_addition(&mut rules, &snapshot, &post_addition);
+
+        assert_eq!(rules[0].monitor_index, 0);
     }
 }
