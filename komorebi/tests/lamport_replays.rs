@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use komorebi::DATA_DIR;
@@ -25,6 +26,8 @@ use komorebi::window_manager::WindowManager;
 use komorebi::workspace::Workspace;
 use uds_windows::UnixListener;
 
+static REPLAY_SOCK_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn make_wm() -> (WindowManager, PathBuf) {
     let (_tx, rx) = crossbeam_channel::unbounded();
     let mut monitors = Ring::default();
@@ -37,9 +40,11 @@ fn make_wm() -> (WindowManager, PathBuf) {
     m0.workspaces_mut().push_back(ws0);
     monitors.elements_mut().push_back(m0);
 
+    let seq = REPLAY_SOCK_SEQ.fetch_add(1, Ordering::Relaxed);
     let sock_path = std::env::temp_dir().join(format!(
-        "komorebi_lamport_replay_{}_{}.sock",
+        "komorebi_lamport_replay_{}_{}_{}.sock",
         std::process::id(),
+        seq,
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -253,4 +258,141 @@ fn lamport_replay_disabled_managers_nonblocking_and_gated() {
     stackbar_manager::STACKBAR_MODE.store(prev_s);
 
     assert!(b_empty && t_empty && s_empty);
+}
+
+#[test]
+fn lamport_replay_b2_floating_window_external_drag_detected_by_state_diff() {
+    let (mut wm, sock) = make_wm();
+    let float_hwnd = 5050;
+    {
+        let ws = wm.focused_workspace_mut().unwrap();
+        ws.floating_windows_mut()
+            .push_back(Window::from(float_hwnd));
+    }
+
+    let s0 = State::from(&wm);
+    assert!(!s0.has_been_modified(&wm));
+
+    let rect_a = komorebi::core::Rect {
+        left: 100,
+        top: 100,
+        right: 600,
+        bottom: 400,
+    };
+    assert!(
+        wm.focused_workspace_mut()
+            .unwrap()
+            .record_floating_window_rect(float_hwnd, rect_a)
+    );
+    assert!(
+        s0.has_been_modified(&wm),
+        "external OS drag of a floating window must mark State::has_been_modified == true"
+    );
+
+    // Repeating the identical rect (e.g. titlebar click without moving) must not fire a spurious diff.
+    let s1 = State::from(&wm);
+    assert!(
+        !wm.focused_workspace_mut()
+            .unwrap()
+            .record_floating_window_rect(float_hwnd, rect_a)
+    );
+    assert!(!s1.has_been_modified(&wm));
+
+    // Dragging to a second geometry must fire a state diff.
+    let rect_b = komorebi::core::Rect {
+        left: 250,
+        top: 180,
+        right: 600,
+        bottom: 400,
+    };
+    assert!(
+        wm.focused_workspace_mut()
+            .unwrap()
+            .record_floating_window_rect(float_hwnd, rect_b)
+    );
+    assert!(s1.has_been_modified(&wm));
+
+    // Removing the floating window must prune its cached geometry (no stale HWND leak).
+    wm.focused_workspace_mut()
+        .unwrap()
+        .remove_window(float_hwnd)
+        .unwrap();
+    assert!(
+        !wm.focused_workspace()
+            .unwrap()
+            .floating_window_rects
+            .contains_key(&float_hwnd)
+    );
+
+    drop(wm);
+    let _ = std::fs::remove_file(sock);
+}
+
+#[test]
+fn lamport_replay_deadlock_detection_multithreaded_stress() {
+    use komorebi::SUBSCRIPTION_PIPES;
+    use komorebi::border_manager::Border;
+    use komorebi::core::WindowKind;
+    use komorebi::window::evict_meta_cache;
+
+    let shared_border = Arc::new(Border::from(0));
+    let mut handles = Vec::new();
+
+    // Threads 1-2: metadata eviction + subscriber presence/registry ordering
+    for t in 0..2 {
+        handles.push(std::thread::spawn(move || {
+            let evt = komorebi::NotificationEvent::Socket(komorebi::core::SocketMessage::State);
+            for i in 0..300 {
+                let _ = komorebi::has_subscribers();
+                let _ = komorebi::has_subscribers_for_event(&evt, false);
+                let _s = SUBSCRIPTION_SOCKETS.lock();
+                let _p = SUBSCRIPTION_PIPES.lock();
+                let _o = SUBSCRIPTION_SOCKET_OPTIONS.lock();
+                drop(_o);
+                drop(_p);
+                drop(_s);
+                evict_meta_cache((t * 1000 + i) as isize);
+            }
+        }));
+    }
+
+    // Threads 3-4: concurrent Border heap accessors + manager notification gates
+    for t in 0..2 {
+        let border = Arc::clone(&shared_border);
+        handles.push(std::thread::spawn(move || {
+            for i in 0..300 {
+                border.set_tracking_hwnd((t * 1000 + i) as isize);
+                border.set_window_kind(if i % 2 == 0 {
+                    WindowKind::Single
+                } else {
+                    WindowKind::Floating
+                });
+                border.set_monitor_idx(Some(i % 2));
+                border.set_window_rect(komorebi::core::Rect {
+                    left: i as i32,
+                    top: 0,
+                    right: 400,
+                    bottom: 300,
+                });
+                let _ = border.tracking_hwnd();
+                let _ = border.window_kind();
+                let _ = border.monitor_idx();
+                let _ = border.window_rect();
+            }
+        }));
+    }
+
+    for h in handles {
+        h.join().expect("stress worker must complete without panic");
+    }
+
+    #[cfg(feature = "deadlock_detection")]
+    {
+        let deadlocks = parking_lot::deadlock::check_deadlock();
+        assert!(
+            deadlocks.is_empty(),
+            "parking_lot deadlock detector caught {} cycle(s)",
+            deadlocks.len()
+        );
+    }
 }

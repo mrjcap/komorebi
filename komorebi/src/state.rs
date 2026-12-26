@@ -79,6 +79,7 @@ fn workspace_state_eq(snapshot: &Workspace, live: &Workspace) -> bool {
         && snapshot.maximized_window == live.maximized_window
         && snapshot.maximized_window_restore_idx == live.maximized_window_restore_idx
         && snapshot.floating_windows == live.floating_windows
+        && snapshot.floating_window_rects == live.floating_window_rects
         && snapshot.layout == live.layout
         && snapshot.layout_options == live.layout_options
         && snapshot.layout_rules == live.layout_rules
@@ -323,6 +324,7 @@ impl From<&WindowManager> for State {
                                 .initial_window_placement_rules
                                 .clone(),
                             scrolling: None,
+                            floating_window_rects: workspace.floating_window_rects.clone(),
                         })
                         .collect::<VecDeque<_>>();
                     ws.focus(monitor.workspaces.focused_idx());

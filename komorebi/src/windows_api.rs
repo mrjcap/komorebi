@@ -1324,7 +1324,7 @@ impl WindowsApi {
     pub fn create_border_window(
         name: PCWSTR,
         instance: isize,
-        border: *mut Border,
+        border: *const Border,
     ) -> eyre::Result<isize> {
         unsafe {
             CreateWindowExW(

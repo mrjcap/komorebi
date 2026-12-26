@@ -1923,15 +1923,19 @@ if (!(Get-Process komorebi-bar -ErrorAction SilentlyContinue))
                 SUBSCRIPTION_SOCKET_OPTIONS.lock().remove(socket);
             }
             SocketMessage::AddSubscriberPipe(ref subscriber) => {
-                let mut pipes = SUBSCRIPTION_PIPES.lock();
+                validate_subscriber_socket_name(subscriber)?;
                 let pipe_path = format!(r"\\.\pipe\{subscriber}");
+                // Connect before locking SUBSCRIPTION_PIPES so a slow pipe open cannot stall
+                // concurrent notifications or subscriber presence checks.
                 let pipe = connect(&pipe_path).wrap_err(
                     format!("the named pipe '{}' has not yet been created; please create it before running this command", pipe_path)
                 )?;
 
+                let mut pipes = SUBSCRIPTION_PIPES.lock();
                 pipes.insert(subscriber.clone(), pipe);
             }
             SocketMessage::RemoveSubscriberPipe(ref subscriber) => {
+                validate_subscriber_socket_name(subscriber)?;
                 let mut pipes = SUBSCRIPTION_PIPES.lock();
                 pipes.remove(subscriber);
             }

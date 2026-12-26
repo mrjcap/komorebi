@@ -132,7 +132,7 @@ def run_tlc() -> bool:
                     v_desc = f"{v_desc}, DEADLOCK"
                 print(f"  [CTRL] {spec}.buggy.cfg caught expected failure(s): {v_desc}")
             else:
-                print(f"  [FAIL] {spec}.buggy.cfg did NOT fail β€” invariant may be vacuous!")
+                print(f"  [FAIL] {spec}.buggy.cfg did NOT fail Ξ²β‚¬β€ invariant may be vacuous!")
                 ok = False
     return ok
 
@@ -203,6 +203,7 @@ def verify_code() -> bool:
     lib_rs = read_src("komorebi/src/lib.rs")
     state_rs = read_src("komorebi/src/state.rs")
     bm = read_src("komorebi/src/border_manager/mod.rs")
+    border_rs = read_src("komorebi/src/border_manager/border.rs")
     sm = read_src("komorebi/src/stackbar_manager/mod.rs")
     tm = read_src("komorebi/src/transparency_manager.rs")
     am = read_src("komorebi/src/animation/animation_manager.rs")
@@ -336,6 +337,33 @@ def verify_code() -> bool:
         "process_event.rs/workspace.rs/static_config.rs/window_manager.rs must enforce PRESELECT, sibling restore, floating_layer_behaviour, and rule deduplication",
     ))
 
+    # 6. Round-3 closure guards (B1 heap BorderHandle, B2 floating drag diff, P1 named-pipe security)
+    guards.append((
+        "B1: Heap-owned BorderHandle (Arc<Border>, no stack Box::from_raw UB, WM_NCDESTROY clear, GDI DeleteObject)",
+        "pub struct BorderHandle(Arc<Border>)" in border_rs
+        and "Box::from_raw" not in border_rs
+        and "Box::into_raw" not in bm
+        and "WM_NCDESTROY" in border_rs
+        and "DeleteObject(" in border_rs,
+        "border.rs/border_manager/mod.rs must heap-own Border via Arc/BorderHandle without stack Box::from_raw UB",
+    ))
+    guards.append((
+        "B2: Floating-window external drag detection (floating_window_rects in Workspace, MoveResizeEnd, State::has_been_modified)",
+        "pub floating_window_rects: HashMap<isize, Rect>" in ws
+        and "record_floating_window_rect" in pe
+        and "snapshot.floating_window_rects == live.floating_window_rects" in state_rs,
+        "External OS drags of floating windows must update Workspace.floating_window_rects and trigger State::has_been_modified",
+    ))
+    pipe_start = pc.find("SocketMessage::AddSubscriberPipe(")
+    pipe_end = pc.find("SocketMessage::MouseFollowsFocus(", pipe_start)
+    pipe_body = pc[pipe_start:pipe_end]
+    guards.append((
+        "P1: Named-pipe subscriber validation + connect-before-lock in AddSubscriberPipe/RemoveSubscriberPipe",
+        pipe_body.count("validate_subscriber_socket_name(") >= 2
+        and pipe_body.find("connect(&pipe_path)") < pipe_body.find("SUBSCRIPTION_PIPES.lock()"),
+        "AddSubscriberPipe/RemoveSubscriberPipe must validate subscriber names and connect before locking SUBSCRIPTION_PIPES",
+    ))
+
     # Refine S8 check cleanly without tautological `or`
     s8_idx = next(i for i, g in enumerate(guards) if g[0].startswith("S8:"))
     s8_ok = (
@@ -348,7 +376,7 @@ def verify_code() -> bool:
 
     passed = 0
     failed = 0
-    print("[VERIFY-CODE] Checking 20 real-code conformance guards:")
+    print(f"[VERIFY-CODE] Checking {len(guards)} real-code conformance guards:")
     for name, cond, msg in guards:
         if cond:
             print(f"  [PASS] {name}")
@@ -361,7 +389,7 @@ def verify_code() -> bool:
 
 
 def run_replay_bug() -> bool:
-    print("[REPLAY-BUG] Running deterministic Rust counterexample replay tests (lamport_replay_)...")
+    print("[REPLAY-BUG] Running deterministic Rust counterexample replay & deadlock-stress tests (lamport_replay_)...")
     res = run_cmd(
         ["cargo", "test", "--workspace", "--", "lamport_replay_"],
         REPO_ROOT,
@@ -370,11 +398,25 @@ def run_replay_bug() -> bool:
     m_all = re.findall(r"test result: ok\. (\d+) passed; (\d+) failed", output)
     total_passed = sum(int(p) for p, _ in m_all)
     total_failed = sum(int(f) for _, f in m_all)
-    if res.returncode == 0 and total_passed > 0 and total_failed == 0:
-        print(f"  [PASS] {total_passed} deterministic counterexample replay tests passed")
+    if not (res.returncode == 0 and total_passed > 0 and total_failed == 0):
+        print(f"  [FAIL] replay tests failed or missing (exit={res.returncode}, passed={total_passed}, failed={total_failed})")
+        print(output[-1200:])
+        return False
+    print(f"  [PASS] {total_passed} deterministic counterexample replay tests passed")
+
+    res_dd = run_cmd(
+        ["cargo", "test", "-p", "komorebi", "--features", "deadlock_detection", "--", "lamport_replay_"],
+        REPO_ROOT,
+    )
+    dd_out = res_dd.stdout + res_dd.stderr
+    dd_all = re.findall(r"test result: ok\. (\d+) passed; (\d+) failed", dd_out)
+    dd_passed = sum(int(p) for p, _ in dd_all)
+    dd_failed = sum(int(f) for _, f in dd_all)
+    if res_dd.returncode == 0 and dd_passed > 0 and dd_failed == 0:
+        print(f"  [PASS] {dd_passed} komorebi replay + stress tests passed under --features deadlock_detection")
         return True
-    print(f"  [FAIL] replay tests failed or missing (exit={res.returncode}, passed={total_passed}, failed={total_failed})")
-    print(output[-1200:])
+    print(f"  [FAIL] deadlock_detection replay tests failed (exit={res_dd.returncode})")
+    print(dd_out[-1200:])
     return False
 
 
@@ -390,7 +432,7 @@ def run_e2e() -> bool:
     if res.returncode == 0:
         m = re.search(r"test result: ok\. (\d+) passed", res.stdout)
         cnt = m.group(1) if m else "?"
-        print(f"  [PASS] e2e_ipc_contract ({cnt} live UDS + CLI binary tests passed)")
+        print(f"  [PASS] e2e_ipc_contract ({cnt} live UDS + Win32 Named Pipe + CLI binary tests passed)")
     else:
         print(f"  [FAIL] e2e_ipc_contract (exit={res.returncode})")
         print((res.stdout + res.stderr)[-1200:])

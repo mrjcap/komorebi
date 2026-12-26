@@ -191,7 +191,7 @@ lazy_static! {
     ]));
     static ref DUPLICATE_MONITOR_SERIAL_IDS: Arc<RwLock<Vec<String>>> =
         Arc::new(RwLock::new(Vec::new()));
-    static ref SUBSCRIPTION_PIPES: Arc<Mutex<HashMap<String, File>>> =
+    pub static ref SUBSCRIPTION_PIPES: Arc<Mutex<HashMap<String, File>>> =
         Arc::new(Mutex::new(HashMap::new()));
     pub static ref SUBSCRIPTION_SOCKETS: Arc<Mutex<HashMap<String, PathBuf>>> =
         Arc::new(Mutex::new(HashMap::new()));
@@ -651,5 +651,34 @@ mod runtime_perf_tests {
         assert!(stackbar_empty);
         assert!(border_empty);
         assert!(border_none);
+    }
+
+    #[test]
+    fn lamport_replay_canonical_rule_lock_order_stress() {
+        let mut handles = Vec::new();
+        for t in 0..4 {
+            handles.push(std::thread::spawn(move || {
+                for i in 0..300 {
+                    let _re = REGEX_IDENTIFIERS.lock();
+                    let _on = OBJECT_NAME_CHANGE_ON_LAUNCH.lock();
+                    drop(_on);
+                    drop(_re);
+                    window::evict_meta_cache((t * 1000 + i) as isize);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("rule lock stress thread must finish");
+        }
+
+        #[cfg(feature = "deadlock_detection")]
+        {
+            let deadlocks = parking_lot::deadlock::check_deadlock();
+            assert!(
+                deadlocks.is_empty(),
+                "parking_lot deadlock detector caught {} cycle(s)",
+                deadlocks.len()
+            );
+        }
     }
 }

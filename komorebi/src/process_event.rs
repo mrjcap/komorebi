@@ -907,6 +907,13 @@ impl WindowManager {
                             self.update_focused_workspace(false, false)?;
                         }
                     }
+                } else if workspace
+                    .floating_windows()
+                    .iter()
+                    .any(|w| w.hwnd == window.hwnd)
+                    && new_position != old_position
+                {
+                    workspace.record_floating_window_rect(window.hwnd, new_position);
                 }
             }
             WindowManagerEvent::Maximize(_, window) => {

@@ -58,7 +58,7 @@ jobs:
       - name: Workspace unit, deadlock_detection & counterexample replay tests
         run: |
           cargo test --workspace
-          cargo test -p komorebi --features deadlock_detection --lib runtime_perf_tests
+          cargo test -p komorebi --features deadlock_detection
           python spec/verify.py --replay-bug
       - name: Live UDS IPC & compiled komorebic CLI E2E contract parity
         run: python spec/verify.py --e2e

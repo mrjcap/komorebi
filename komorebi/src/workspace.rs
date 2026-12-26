@@ -110,6 +110,11 @@ pub struct Workspace {
     #[serde(skip)]
     #[cfg_attr(feature = "schemars", schemars(skip))]
     pub(crate) scrolling: Option<ScrollingSpace<String>>,
+    /// Last observed geometry of floating windows updated on `MoveResizeEnd`, enabling
+    /// `State::has_been_modified` to detect external OS drags/resizes without Win32 syscalls.
+    #[serde(skip)]
+    #[cfg_attr(feature = "schemars", schemars(skip))]
+    pub floating_window_rects: HashMap<isize, Rect>,
 }
 
 #[derive(Debug, Default, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -168,6 +173,7 @@ impl Default for Workspace {
             promotion_swap_container_idx: None,
             initial_window_placement_rules: None,
             scrolling: None,
+            floating_window_rects: HashMap::new(),
         }
     }
 }
@@ -1194,6 +1200,7 @@ impl Workspace {
 
         if self.floating_windows().iter().any(|w| w.hwnd == hwnd) {
             self.floating_windows_mut().retain(|w| w.hwnd != hwnd);
+            self.floating_window_rects.remove(&hwnd);
             self.clamp_floating_focus();
             if self.floating_windows().is_empty() {
                 self.layer = WorkspaceLayer::Tiling;
@@ -2004,6 +2011,7 @@ impl Workspace {
         if matches!(self.layer, WorkspaceLayer::Floating) {
             let floating_window_idx = self.focused_floating_window_idx();
             if let Some(window) = self.floating_windows_mut().remove(floating_window_idx) {
+                self.floating_window_rects.remove(&window.hwnd);
                 self.clamp_floating_focus();
                 self.maximized_window = Option::from(window);
                 self.maximized_window_restore_idx = Option::from(focused_idx);
@@ -2123,6 +2131,13 @@ impl Workspace {
         }
     }
 
+    pub fn record_floating_window_rect(&mut self, hwnd: isize, rect: Rect) -> bool {
+        if !self.floating_windows().iter().any(|w| w.hwnd == hwnd) {
+            return false;
+        }
+        self.floating_window_rects.insert(hwnd, rect) != Some(rect)
+    }
+
     pub fn remove_focused_floating_window(&mut self) -> Option<Window> {
         let hwnd = WindowsApi::foreground_window().ok()?;
 
@@ -2138,6 +2153,9 @@ impl Workspace {
             Some(idx) => {
                 if self.floating_windows().get(idx).is_some() {
                     let removed = self.floating_windows_mut().remove(idx);
+                    if let Some(window) = removed {
+                        self.floating_window_rects.remove(&window.hwnd);
+                    }
                     self.clamp_floating_focus();
                     removed
                 } else {

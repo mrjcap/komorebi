@@ -11,6 +11,7 @@ use crate::windows_api;
 use crate::workspace::Workspace;
 use crate::workspace::WorkspaceLayer;
 pub use border::Border;
+pub use border::BorderHandle;
 use border::border_hwnds;
 use crossbeam_channel::Receiver;
 use crossbeam_channel::Sender;
@@ -79,7 +80,7 @@ lazy_static! {
 }
 
 lazy_static! {
-    static ref BORDER_STATE: Mutex<HashMap<String, Box<Border>>> = Mutex::new(HashMap::new());
+    static ref BORDER_STATE: Mutex<HashMap<String, BorderHandle>> = Mutex::new(HashMap::new());
     static ref WINDOWS_BORDERS: Mutex<HashMap<isize, String>> = Mutex::new(HashMap::new());
 }
 
@@ -244,8 +245,8 @@ pub fn window_border(hwnd: isize) -> Option<BorderInfo> {
 
     let id = WINDOWS_BORDERS.lock().get(&hwnd)?.clone();
     BORDER_STATE.lock().get(&id).map(|b| BorderInfo {
-        border_hwnd: b.hwnd,
-        window_kind: b.window_kind,
+        border_hwnd: b.raw_hwnd(),
+        window_kind: b.window_kind(),
     })
 }
 
@@ -327,7 +328,7 @@ pub fn destroy_all_borders() -> color_eyre::Result<()> {
     let mut borders = BORDER_STATE.lock();
     tracing::info!(
         "purging known borders: {:?}",
-        borders.iter().map(|b| b.1.hwnd).collect::<Vec<_>>()
+        borders.iter().map(|b| b.1.raw_hwnd()).collect::<Vec<_>>()
     );
 
     for (_, border) in borders.drain() {
@@ -350,7 +351,7 @@ pub fn destroy_all_borders() -> color_eyre::Result<()> {
         tracing::info!("purging unknown borders: {:?}", remaining_hwnds);
 
         for hwnd in remaining_hwnds {
-            let _ = destroy_border(Box::new(Border::from(hwnd)));
+            let _ = Border::from(hwnd).destroy();
         }
     }
 
@@ -714,34 +715,35 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
                             } else {
                                 WindowKind::Monocle
                             };
-                            border.window_kind = new_focus_state;
+                            border.set_window_kind(new_focus_state);
 
                             // Update the borders tracking_hwnd in case it changed and remove the
                             // old `tracking_hwnd` from `WINDOWS_BORDERS` if needed.
-                            if border.tracking_hwnd != focused_window_hwnd {
-                                if let Some(previous) = windows_borders.get(&border.tracking_hwnd) {
+                            let prev_tracking_hwnd = border.tracking_hwnd();
+                            if prev_tracking_hwnd != focused_window_hwnd {
+                                if let Some(previous) = windows_borders.get(&prev_tracking_hwnd) {
                                     // Only remove the border from `windows_borders` if it
                                     // still corresponds to the same border, if doesn't then
                                     // it means it was already updated by another border for
                                     // that window and in that case we don't want to remove it.
                                     if previous == &id {
-                                        windows_borders.remove(&border.tracking_hwnd);
+                                        windows_borders.remove(&prev_tracking_hwnd);
                                     }
                                 }
-                                border.tracking_hwnd = focused_window_hwnd;
-                                if !WindowsApi::is_window_visible(border.hwnd) {
-                                    WindowsApi::restore_window(border.hwnd);
+                                border.set_tracking_hwnd(focused_window_hwnd);
+                                if !WindowsApi::is_window_visible(border.raw_hwnd()) {
+                                    WindowsApi::restore_window(border.raw_hwnd());
                                 }
                             }
 
                             // Update the border's monitor idx in case it changed
-                            border.monitor_idx = Some(monitor_idx);
+                            border.set_monitor_idx(Some(monitor_idx));
 
                             let rect = if !new_border && leaves_border_alone(focused_window_hwnd) {
                                 tracing::trace!(
                                     "border: left the border of hwnd {focused_window_hwnd} to its ghost's animation"
                                 );
-                                border.window_rect
+                                border.window_rect()
                             } else {
                                 match WindowsApi::window_rect(focused_window_hwnd) {
                                     Ok(rect) => rect,
@@ -755,7 +757,7 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
                                     }
                                 }
                             };
-                            border.window_rect = rect;
+                            border.set_window_rect(rect);
 
                             if new_border {
                                 if let Err(error) = border.set_position(&rect, focused_window_hwnd)
@@ -780,7 +782,7 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
 
                             windows_borders.insert(focused_window_hwnd, id);
 
-                            let border_hwnd = border.hwnd;
+                            let border_hwnd = border.raw_hwnd();
 
                             if ws.layer == WorkspaceLayer::Floating {
                                 handle_floating_borders(
@@ -799,11 +801,11 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
                                     &mut windows_borders,
                                     monitor_idx,
                                     |_, b| {
-                                        border_hwnd != b.hwnd
+                                        border_hwnd != b.raw_hwnd()
                                             && !ws
                                                 .floating_windows()
                                                 .iter()
-                                                .any(|w| w.hwnd == b.tracking_hwnd)
+                                                .any(|w| w.hwnd == b.tracking_hwnd())
                                     },
                                 )?;
                             } else {
@@ -812,7 +814,7 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
                                     &mut borders,
                                     &mut windows_borders,
                                     monitor_idx,
-                                    |_, b| border_hwnd != b.hwnd,
+                                    |_, b| border_hwnd != b.raw_hwnd(),
                                 )?;
                             }
                             continue 'monitors;
@@ -890,7 +892,7 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
                                 }
                             };
 
-                            let last_focus_state = border.window_kind;
+                            let last_focus_state = border.window_kind();
 
                             let new_focus_state = if idx != ws.focused_container_idx()
                                 || monitor_idx != focused_monitor_idx
@@ -907,28 +909,29 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
                                 WindowKind::Single
                             };
 
-                            border.window_kind = new_focus_state;
+                            border.set_window_kind(new_focus_state);
 
                             // Update the borders `tracking_hwnd` in case it changed and remove the
                             // old `tracking_hwnd` from `WINDOWS_BORDERS` if needed.
-                            if border.tracking_hwnd != focused_window_hwnd {
-                                if let Some(previous) = windows_borders.get(&border.tracking_hwnd) {
+                            let prev_tracking_hwnd = border.tracking_hwnd();
+                            if prev_tracking_hwnd != focused_window_hwnd {
+                                if let Some(previous) = windows_borders.get(&prev_tracking_hwnd) {
                                     // Only remove the border from `windows_borders` if it
                                     // still corresponds to the same border, if doesn't then
                                     // it means it was already updated by another border for
                                     // that window and in that case we don't want to remove it.
                                     if previous == &id {
-                                        windows_borders.remove(&border.tracking_hwnd);
+                                        windows_borders.remove(&prev_tracking_hwnd);
                                     }
                                 }
-                                border.tracking_hwnd = focused_window_hwnd;
-                                if !WindowsApi::is_window_visible(border.hwnd) {
-                                    WindowsApi::restore_window(border.hwnd);
+                                border.set_tracking_hwnd(focused_window_hwnd);
+                                if !WindowsApi::is_window_visible(border.raw_hwnd()) {
+                                    WindowsApi::restore_window(border.raw_hwnd());
                                 }
                             }
 
                             // Update the border's monitor idx in case it changed
-                            border.monitor_idx = Some(monitor_idx);
+                            border.set_monitor_idx(Some(monitor_idx));
 
                             // avoid getting into a thread restart loop if we try to look up
                             // rect info for a window that has been destroyed by the time
@@ -937,7 +940,7 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
                                 tracing::trace!(
                                     "border: left the border of hwnd {focused_window_hwnd} to its ghost's animation"
                                 );
-                                border.window_rect
+                                border.window_rect()
                             } else {
                                 match WindowsApi::window_rect(focused_window_hwnd) {
                                     Ok(rect) => rect,
@@ -947,7 +950,7 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
                                     }
                                 }
                             };
-                            border.window_rect = rect;
+                            border.set_window_rect(rect);
 
                             let should_invalidate = new_border
                                 || (last_focus_state != new_focus_state)
@@ -1008,7 +1011,7 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
 }
 
 fn handle_floating_borders(
-    borders: &mut HashMap<String, Box<Border>>,
+    borders: &mut HashMap<String, BorderHandle>,
     windows_borders: &mut HashMap<isize, String>,
     ws: &Workspace,
     monitor_idx: usize,
@@ -1033,7 +1036,7 @@ fn handle_floating_borders(
             }
         };
 
-        let last_focus_state = border.window_kind;
+        let last_focus_state = border.window_kind();
 
         let new_focus_state = if foreground_window == window.hwnd {
             WindowKind::Floating
@@ -1041,17 +1044,17 @@ fn handle_floating_borders(
             WindowKind::Unfocused
         };
 
-        border.window_kind = new_focus_state;
+        border.set_window_kind(new_focus_state);
 
         // Update the border's monitor idx in case it changed
-        border.monitor_idx = Some(monitor_idx);
+        border.set_monitor_idx(Some(monitor_idx));
 
         let rect = if !new_border && leaves_border_alone(window.hwnd) {
             tracing::trace!(
                 "border: left the border of hwnd {} to its ghost's animation",
                 window.hwnd
             );
-            border.window_rect
+            border.window_rect()
         } else {
             match WindowsApi::window_rect(window.hwnd) {
                 Ok(rect) => rect,
@@ -1065,7 +1068,7 @@ fn handle_floating_borders(
                 }
             }
         };
-        border.window_rect = rect;
+        border.set_window_rect(rect);
 
         let should_invalidate =
             new_border || (last_focus_state != new_focus_state) || layer_changed || forced_update;
@@ -1102,7 +1105,7 @@ fn handle_floating_borders(
 /// the container id and the border and returns a bool, if true that border
 /// will be removed.
 fn remove_borders(
-    borders: &mut HashMap<String, Box<Border>>,
+    borders: &mut HashMap<String, BorderHandle>,
     windows_borders: &mut HashMap<isize, String>,
     monitor_idx: usize,
     condition: impl Fn(&String, &Border) -> bool,
@@ -1110,11 +1113,11 @@ fn remove_borders(
     let mut to_remove = vec![];
     for (id, border) in borders.iter() {
         // if border is on this monitor
-        if border.monitor_idx.is_some_and(|idx| idx == monitor_idx)
+        if border.monitor_idx().is_some_and(|idx| idx == monitor_idx)
             // and the condition applies
             && condition(id, border)
             // and the border is visible (we don't remove hidden borders)
-            && WindowsApi::is_window_visible(border.hwnd)
+            && WindowsApi::is_window_visible(border.raw_hwnd())
         {
             // we mark it to be removed
             to_remove.push(id.clone());
@@ -1131,7 +1134,7 @@ fn remove_borders(
 /// Removes the border with `id` and all its related info from all maps
 fn remove_border(
     id: &str,
-    borders: &mut HashMap<String, Box<Border>>,
+    borders: &mut HashMap<String, BorderHandle>,
     windows_borders: &mut HashMap<isize, String>,
 ) -> color_eyre::Result<()> {
     // the border of a window that is about to slide out is the only one there is
@@ -1139,34 +1142,26 @@ fn remove_border(
     // and its border with it, when that is
     if borders
         .get(id)
-        .is_some_and(|border| crate::animation::transition::is_exiting(border.tracking_hwnd))
+        .is_some_and(|border| crate::animation::transition::is_exiting(border.tracking_hwnd()))
     {
         return Ok(());
     }
 
     if let Some(removed_border) = borders.remove(id) {
-        windows_borders.remove(&removed_border.tracking_hwnd);
+        windows_borders.remove(&removed_border.tracking_hwnd());
         destroy_border(removed_border)?;
     }
 
     Ok(())
 }
 
-/// IMPORTANT: BEWARE when changing this function. We need to make sure that we don't let the
-/// `Box<Border>` be dropped normally. We need to turn the `Box` into the raw pointer and use that
-/// pointer to call the `.destroy()` funtion of the border so it closes the window. This way the
-/// `Box` is consumed and the pointer is dropped like a normal `Copy` number instead of trying to
-/// drop the struct it points to. The actual border is owned by the thread that created the window
-/// and once the window closes that thread gets out of its loop, finishes and properly disposes of
-/// the border.
-fn destroy_border(border: Box<Border>) -> color_eyre::Result<()> {
-    let raw_pointer = Box::into_raw(border);
-    unsafe {
-        // Now safe to destroy window; ignore already-destroyed/invalid HWND errors
-        // so stale handles never abort the notification loop.
-        if let Err(error) = (*raw_pointer).destroy() {
-            tracing::debug!("border: destroy returned error (ignored): {error}");
-        }
+/// Signals destruction and posts `WM_CLOSE` to the border's Win32 window.
+/// `BorderHandle` is backed by a heap-allocated `Arc<Border>` whose second clone is owned by the
+/// border's message-loop thread until `WM_DESTROY` clears `GWLP_USERDATA` and the thread exits.
+fn destroy_border(border: BorderHandle) -> color_eyre::Result<()> {
+    // Ignore already-destroyed/invalid HWND errors so stale handles never abort the notification loop.
+    if let Err(error) = border.destroy() {
+        tracing::debug!("border: destroy returned error (ignored): {error}");
     }
     Ok(())
 }

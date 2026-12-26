@@ -14,9 +14,11 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use komorebi::SUBSCRIPTION_PIPES;
 use komorebi::SUBSCRIPTION_SOCKET_OPTIONS;
 use komorebi::SUBSCRIPTION_SOCKETS;
 use komorebi::SubscribeOptions;
@@ -41,11 +43,15 @@ struct IsolatedUdsServer {
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
+static E2E_SEQ: AtomicU64 = AtomicU64::new(0);
+
 impl IsolatedUdsServer {
     fn start() -> Self {
+        let seq = E2E_SEQ.fetch_add(1, Ordering::Relaxed);
         let unique = format!(
-            "komorebi_e2e_{}_{}",
+            "komorebi_e2e_{}_{}_{}",
             std::process::id(),
+            seq,
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -375,5 +381,105 @@ fn e2e_real_compiled_komorebic_binary_against_live_uds_server() {
     assert!(
         !stderr.contains("panicked at"),
         "komorebic must fail cleanly without Rust panic backtrace: {stderr}"
+    );
+}
+
+#[test]
+fn e2e_named_pipe_subscriber_delivery_traversal_rejection_and_broken_pipe_eviction() {
+    use std::io::BufRead;
+    use std::io::BufReader;
+
+    let srv = IsolatedUdsServer::start();
+
+    // 1. Path traversal / malformed named-pipe names MUST be rejected fail-stop.
+    for bad in ["../evil", r"a\b", "a/b", "C:pipe", "", "."] {
+        let _ = srv.send_msg(&SocketMessage::AddSubscriberPipe(bad.to_string()));
+        assert!(
+            !SUBSCRIPTION_PIPES.lock().contains_key(bad),
+            "rejected pipe name {bad:?} must never be registered"
+        );
+    }
+
+    // 2. Stand up a REAL Windows Named Pipe server via miow::pipe::NamedPipeBuilder.
+    let pipe_seq = E2E_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pipe_name = format!(
+        "komorebi_e2e_pipe_{}_{}_{}",
+        std::process::id(),
+        pipe_seq,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let pipe_path = format!(r"\\.\pipe\{pipe_name}");
+    let pipe_server = miow::pipe::NamedPipeBuilder::new(&pipe_path)
+        .first(true)
+        .inbound(true)
+        .outbound(false)
+        .accept_remote(false)
+        .create()
+        .expect("create real Windows named pipe server");
+
+    let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
+    let (closed_tx, closed_rx) = std::sync::mpsc::channel::<()>();
+    let server_thread = std::thread::spawn(move || {
+        pipe_server
+            .connect()
+            .expect("client should connect to real named pipe");
+        let mut reader = BufReader::new(pipe_server);
+        let mut line = String::new();
+        // Read the first delivered JSON notification line (AddSubscriberPipe or ResizeDelta)
+        let _ = reader.read_line(&mut line);
+        let _ = line_tx.send(line);
+        // Read one more line if AddSubscriberPipe sent an initial notification first
+        let mut line2 = String::new();
+        if reader.read_line(&mut line2).is_ok() && !line2.is_empty() {
+            let _ = line_tx.send(line2);
+        }
+        // Close the server pipe handle so the next write hits ERROR_BROKEN_PIPE / ERROR_NO_DATA
+        drop(reader);
+        let _ = closed_tx.send(());
+    });
+
+    // 3. Subscribe over real UDS (AddSubscriberPipe connects to the live Win32 named pipe).
+    let _ = srv.send_msg(&SocketMessage::AddSubscriberPipe(pipe_name.clone()));
+    assert!(
+        SUBSCRIPTION_PIPES.lock().contains_key(&pipe_name),
+        "real named pipe subscriber must be registered after AddSubscriberPipe"
+    );
+
+    // 4. Trigger a real state-modifying command and verify JSON delivery over the live named pipe.
+    let _ = srv.send_msg(&SocketMessage::ResizeDelta(91));
+    let mut delivered = Vec::new();
+    if let Ok(first) = line_rx.recv_timeout(Duration::from_secs(3)) {
+        delivered.push(first);
+    }
+    if let Ok(second) = line_rx.recv_timeout(Duration::from_secs(2)) {
+        delivered.push(second);
+    }
+    assert!(
+        !delivered.is_empty(),
+        "expected at least one JSON notification delivered over real Win32 named pipe"
+    );
+    let parsed_any = delivered.iter().any(|raw| {
+        serde_json::from_str::<serde_json::Value>(raw.trim())
+            .is_ok_and(|v| v["state"]["resize_delta"] == 91 || v["event"].is_object())
+    });
+    assert!(
+        parsed_any,
+        "named pipe must receive valid Komorebi Notification JSON, got: {delivered:?}"
+    );
+
+    // 5. Wait for server handle closure, send another event, verify broken-pipe eviction.
+    let _ = closed_rx.recv_timeout(Duration::from_secs(3));
+    let _ = server_thread.join();
+    let _ = srv.send_msg(&SocketMessage::ResizeDelta(92));
+    // Send one more in case OS pipe buffer absorbed the first write before returning broken pipe
+    if SUBSCRIPTION_PIPES.lock().contains_key(&pipe_name) {
+        let _ = srv.send_msg(&SocketMessage::ResizeDelta(93));
+    }
+    assert!(
+        !SUBSCRIPTION_PIPES.lock().contains_key(&pipe_name),
+        "closed named pipe must be evicted from SUBSCRIPTION_PIPES on broken pipe"
     );
 }
