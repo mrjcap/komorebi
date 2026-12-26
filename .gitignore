@@ -13,3 +13,4 @@ komorebic/applications.json
 result
 /.direnv
 procdump.exe
+/spec/states/

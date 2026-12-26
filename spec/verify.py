@@ -65,66 +65,75 @@ def run_tlc() -> bool:
     jar = find_tla2tools()
     print(f"[TLC] Using {jar}")
     ok = True
-    for spec in SPECS:
-        # 1. Fixed spec: safety + deadlock freedom + temporal liveness must pass (exit 0)
-        fixed_cmd = [
-            "java",
-            "-XX:+UseParallelGC",
-            "-cp",
-            str(jar),
-            "tlc2.TLC",
-            "-workers",
-            "1",
-            "-fp",
-            "0",
-            "-lncheck",
-            "final",
-            "-cleanup",
-            "-config",
-            f"{spec}.cfg",
-            f"{spec}.tla",
-        ]
-        res = run_cmd(fixed_cmd, SPEC_DIR)
-        distinct = re.search(r"([\d,]+) distinct states found", res.stdout + res.stderr)
-        d_str = distinct.group(1) if distinct else "?"
-        if res.returncode == 0 and "No error has been found." in res.stdout:
-            print(f"  [PASS] {spec}.cfg ({d_str} distinct states, safety + deadlock + liveness OK)")
-        else:
-            print(f"  [FAIL] {spec}.cfg (exit={res.returncode})")
-            print((res.stdout + res.stderr)[-1200:])
-            ok = False
+    with tempfile.TemporaryDirectory(prefix="komorebi_tlc_") as meta_root:
+        for spec in SPECS:
+            # 1. Fixed spec: safety + deadlock freedom + temporal liveness must pass (exit 0)
+            fixed_meta = str(Path(meta_root) / f"{spec}_fixed")
+            fixed_cmd = [
+                "java",
+                "-XX:+UseParallelGC",
+                "-cp",
+                str(jar),
+                "tlc2.TLC",
+                "-metadir",
+                fixed_meta,
+                "-workers",
+                "1",
+                "-fp",
+                "0",
+                "-lncheck",
+                "final",
+                "-cleanup",
+                "-config",
+                f"{spec}.cfg",
+                f"{spec}.tla",
+            ]
+            res = run_cmd(fixed_cmd, SPEC_DIR)
+            distinct = re.search(r"([\d,]+) distinct states found", res.stdout + res.stderr)
+            d_str = distinct.group(1) if distinct else "?"
+            if res.returncode == 0 and "No error has been found." in res.stdout:
+                print(f"  [PASS] {spec}.cfg ({d_str} distinct states, safety + deadlock + liveness OK)")
+            else:
+                print(f"  [FAIL] {spec}.cfg (exit={res.returncode})")
+                print((res.stdout + res.stderr)[-1200:])
+                ok = False
 
-        # 2. Buggy control: must catch at least one invariant violation or deadlock (non-vacuous proof)
-        buggy_cmd = [
-            "java",
-            "-XX:+UseParallelGC",
-            "-cp",
-            str(jar),
-            "tlc2.TLC",
-            "-workers",
-            "1",
-            "-fp",
-            "0",
-            "-lncheck",
-            "final",
-            "-continue",
-            "-cleanup",
-            "-config",
-            f"{spec}.buggy.cfg",
-            f"{spec}.tla",
-        ]
-        res_b = run_cmd(buggy_cmd, SPEC_DIR)
-        combined = res_b.stdout + res_b.stderr
-        violations = sorted(set(re.findall(r"Invariant (\w+) is violated|Deadlock reached", combined)))
-        has_deadlock = "Deadlock reached" in combined or res_b.returncode == 11
-        if violations or has_deadlock or res_b.returncode != 0:
-            v_desc = ", ".join(v for v in violations if v) or ("DEADLOCK" if has_deadlock else f"exit={res_b.returncode}")
-            if has_deadlock and "DEADLOCK" not in v_desc:
-                v_desc = f"{v_desc}, DEADLOCK"
-            print(f"  [CTRL] {spec}.buggy.cfg caught expected failure(s): {v_desc}")
-        else:
-            print(f"  [FAIL] {spec}.buggy.cfg did NOT fail — invariant may be vacuous!")
-            ok = False
+            # 2. Buggy control: must catch at least one invariant violation or deadlock (non-vacuous proof)
+            buggy_meta = str(Path(meta_root) / f"{spec}_buggy")
+            buggy_cmd = [
+                "java",
+                "-XX:+UseParallelGC",
+                "-cp",
+                str(jar),
+                "tlc2.TLC",
+                "-metadir",
+                buggy_meta,
+                "-workers",
+                "1",
+                "-fp",
+                "0",
+                "-lncheck",
+                "final",
+                "-continue",
+                "-cleanup",
+                "-config",
+                f"{spec}.buggy.cfg",
+                f"{spec}.tla",
+            ]
+            res_b = run_cmd(buggy_cmd, SPEC_DIR)
+            combined = res_b.stdout + res_b.stderr
+            violations = sorted(set(re.findall(r"Invariant (\w+) is violated|Deadlock reached", combined)))
+            has_deadlock = "Deadlock reached" in combined or res_b.returncode == 11
+            if violations or has_deadlock or res_b.returncode != 0:
+                v_desc = ", ".join(v for v in violations if v) or (
+                    "DEADLOCK" if has_deadlock else f"exit={res_b.returncode}"
+                )
+                if has_deadlock and "DEADLOCK" not in v_desc:
+                    v_desc = f"{v_desc}, DEADLOCK"
+                print(f"  [CTRL] {spec}.buggy.cfg caught expected failure(s): {v_desc}")
+            else:
+                print(f"  [FAIL] {spec}.buggy.cfg did NOT fail β€” invariant may be vacuous!")
+                ok = False
     return ok
 
 
