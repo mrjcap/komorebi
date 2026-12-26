@@ -40,6 +40,7 @@ pub static BORDER_WIDTH: AtomicI32 = AtomicI32::new(8);
 pub static BORDER_OFFSET: AtomicI32 = AtomicI32::new(-1);
 
 pub static BORDER_ENABLED: AtomicBool = AtomicBool::new(true);
+static HAS_ACTIVE_BORDERS: AtomicBool = AtomicBool::new(false);
 
 lazy_static! {
     pub static ref STYLE: AtomicCell<BorderStyle> = AtomicCell::new(BorderStyle::System);
@@ -218,6 +219,10 @@ pub fn border_look(hwnd: isize) -> Option<BorderLook> {
 }
 
 pub fn window_border(hwnd: isize) -> Option<BorderInfo> {
+    if !BORDER_ENABLED.load(Ordering::Relaxed) {
+        return None;
+    }
+
     let id = WINDOWS_BORDERS.lock().get(&hwnd)?.clone();
     BORDER_STATE.lock().get(&id).map(|b| BorderInfo {
         border_hwnd: b.hwnd,
@@ -281,6 +286,10 @@ pub(crate) fn take_animated_rect(border: isize) -> Option<crate::core::Rect> {
 }
 
 pub fn send_notification(hwnd: Option<isize>) {
+    if !BORDER_ENABLED.load(Ordering::Relaxed) && !HAS_ACTIVE_BORDERS.load(Ordering::Relaxed) {
+        return;
+    }
+
     if event_tx().try_send(Notification::Update(hwnd)).is_err() {
         tracing::warn!("channel is full; dropping notification")
     }
@@ -303,6 +312,7 @@ pub fn destroy_all_borders() -> color_eyre::Result<()> {
         let _ = destroy_border(border);
     }
 
+    HAS_ACTIVE_BORDERS.store(false, Ordering::Release);
     drop(borders);
 
     WINDOWS_BORDERS.lock().clear();
@@ -618,11 +628,14 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
                         destroy_border(border)?;
                     }
 
+                    HAS_ACTIVE_BORDERS.store(false, Ordering::Release);
                     windows_borders.clear();
 
                     previous_is_paused = is_paused;
                     continue 'receiver;
                 }
+
+                HAS_ACTIVE_BORDERS.store(true, Ordering::Release);
 
                 'monitors: for (monitor_idx, m) in monitors.elements().iter().enumerate() {
                     // Only operate on the focused workspace of each monitor

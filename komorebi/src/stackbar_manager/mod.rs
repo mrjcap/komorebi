@@ -34,6 +34,7 @@ pub static STACKBAR_LABEL: AtomicCell<StackbarLabel> = AtomicCell::new(StackbarL
 pub static STACKBAR_MODE: AtomicCell<StackbarMode> = AtomicCell::new(StackbarMode::Never);
 
 pub static STACKBAR_TEMPORARILY_DISABLED: AtomicBool = AtomicBool::new(false);
+static HAS_ACTIVE_STACKBARS: AtomicBool = AtomicBool::new(false);
 
 lazy_static! {
     pub static ref STACKBAR_STATE: Mutex<HashMap<String, Stackbar>> = Mutex::new(HashMap::new());
@@ -59,6 +60,13 @@ fn event_rx() -> Receiver<Notification> {
 }
 
 pub fn send_notification() {
+    if (matches!(STACKBAR_MODE.load(), StackbarMode::Never)
+        || STACKBAR_TEMPORARILY_DISABLED.load(Ordering::Relaxed))
+        && !HAS_ACTIVE_STACKBARS.load(Ordering::Relaxed)
+    {
+        return;
+    }
+
     if event_tx().try_send(Notification).is_err() {
         tracing::warn!("channel is full; dropping notification")
     }
@@ -281,6 +289,7 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
             },
             WindowsApi::window_rect,
         )?;
+        HAS_ACTIVE_STACKBARS.store(!stackbars.is_empty(), Ordering::Release);
     }
 
     Ok(())
