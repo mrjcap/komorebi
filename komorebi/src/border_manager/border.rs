@@ -74,7 +74,9 @@ use windows::Win32::UI::WindowsAndMessaging::WM_DESTROY;
 use windows::Win32::UI::WindowsAndMessaging::WM_NCDESTROY;
 use windows::Win32::UI::WindowsAndMessaging::WM_PAINT;
 use windows::Win32::UI::WindowsAndMessaging::WM_SETCURSOR;
+use windows::Win32::UI::WindowsAndMessaging::WM_SHOWWINDOW;
 use windows::Win32::UI::WindowsAndMessaging::WM_USER;
+use windows::Win32::UI::WindowsAndMessaging::WM_WINDOWPOSCHANGED;
 use windows::Win32::UI::WindowsAndMessaging::WNDCLASSW;
 use windows_core::BOOL;
 use windows_core::PCWSTR;
@@ -249,6 +251,9 @@ pub struct Border {
     window_rect: Mutex<Rect>,
     window_kind: AtomicCell<WindowKind>,
     pub is_destroying: AtomicBool,
+    /// Set when `WM_INVALIDATE` arrives before an async `SWP_SHOWWINDOW` makes this border
+    /// visible, so `WM_WINDOWPOSCHANGED` / `WM_SHOWWINDOW` replays `InvalidateRect` once visible.
+    pending_invalidate: AtomicBool,
     render_state: Mutex<BorderRenderState>,
 }
 
@@ -296,6 +301,7 @@ impl From<isize> for Border {
             window_rect: Mutex::new(Rect::default()),
             window_kind: AtomicCell::new(WindowKind::Unfocused),
             is_destroying: AtomicBool::new(false),
+            pending_invalidate: AtomicBool::new(false),
             render_state: Mutex::new(BorderRenderState {
                 render_target: None,
                 rendered_rect: Rect::default(),
@@ -384,6 +390,7 @@ impl Border {
                 window_rect: Mutex::new(WindowsApi::window_rect(tracking_hwnd).unwrap_or_default()),
                 window_kind: AtomicCell::new(WindowKind::Unfocused),
                 is_destroying: AtomicBool::new(false),
+                pending_invalidate: AtomicBool::new(false),
                 render_state: Mutex::new(BorderRenderState {
                     render_target: None,
                     rendered_rect: Rect::default(),
@@ -843,8 +850,55 @@ impl Border {
                     LRESULT(0)
                 }
                 WM_INVALIDATE => {
-                    let _ = InvalidateRect(Option::from(window), None, false);
+                    let border_pointer: *const Border =
+                        GetWindowLongPtrW(window, GWLP_USERDATA) as _;
+                    if WindowsApi::is_window_visible(window.0 as isize) {
+                        if !border_pointer.is_null() {
+                            (*border_pointer)
+                                .pending_invalidate
+                                .store(false, Ordering::Release);
+                        }
+                        let _ = InvalidateRect(Option::from(window), None, false);
+                    } else if !border_pointer.is_null() {
+                        // In Async window handling mode, `PostMessageW(WM_INVALIDATE)` can run
+                        // before `SetWindowPos(..., SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS)` sets
+                        // WS_VISIBLE. Defer invalidation until visibility completes.
+                        (*border_pointer)
+                            .pending_invalidate
+                            .store(true, Ordering::Release);
+                    }
                     LRESULT(0)
+                }
+                WM_WINDOWPOSCHANGED => {
+                    let result = DefWindowProcW(window, message, wparam, lparam);
+                    let border_pointer: *const Border =
+                        GetWindowLongPtrW(window, GWLP_USERDATA) as _;
+                    if !border_pointer.is_null() {
+                        let border = &*border_pointer;
+                        if !border.is_destroying.load(Ordering::Acquire)
+                            && WindowsApi::is_window_visible(window.0 as isize)
+                            && border.pending_invalidate.swap(false, Ordering::AcqRel)
+                        {
+                            let _ = InvalidateRect(Option::from(window), None, false);
+                        }
+                    }
+                    result
+                }
+                WM_SHOWWINDOW => {
+                    let result = DefWindowProcW(window, message, wparam, lparam);
+                    if wparam.0 != 0 {
+                        let border_pointer: *const Border =
+                            GetWindowLongPtrW(window, GWLP_USERDATA) as _;
+                        if !border_pointer.is_null() {
+                            let border = &*border_pointer;
+                            if !border.is_destroying.load(Ordering::Acquire)
+                                && border.pending_invalidate.load(Ordering::Acquire)
+                            {
+                                border.invalidate();
+                            }
+                        }
+                    }
+                    result
                 }
                 WM_UPDATE_BRUSHES => {
                     let border_pointer: *const Border =

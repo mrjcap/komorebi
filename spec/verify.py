@@ -132,7 +132,7 @@ def run_tlc() -> bool:
                     v_desc = f"{v_desc}, DEADLOCK"
                 print(f"  [CTRL] {spec}.buggy.cfg caught expected failure(s): {v_desc}")
             else:
-                print(f"  [FAIL] {spec}.buggy.cfg did NOT fail Ξ²β‚¬β€ invariant may be vacuous!")
+                print(f"  [FAIL] {spec}.buggy.cfg did NOT fail ΞΒ²Ξ²β€Β¬Ξ²β‚¬Β invariant may be vacuous!")
                 ok = False
     return ok
 
@@ -339,13 +339,15 @@ def verify_code() -> bool:
 
     # 6. Round-3 closure guards (B1 heap BorderHandle, B2 floating drag diff, P1 named-pipe security)
     guards.append((
-        "B1: Heap-owned BorderHandle (Arc<Border>, no stack Box::from_raw UB, WM_NCDESTROY clear, GDI DeleteObject)",
+        "B1: Heap-owned BorderHandle (Arc<Border>, no stack Box::from_raw UB, WM_NCDESTROY, DeleteObject, async pending_invalidate)",
         "pub struct BorderHandle(Arc<Border>)" in border_rs
         and "Box::from_raw" not in border_rs
         and "Box::into_raw" not in bm
         and "WM_NCDESTROY" in border_rs
-        and "DeleteObject(" in border_rs,
-        "border.rs/border_manager/mod.rs must heap-own Border via Arc/BorderHandle without stack Box::from_raw UB",
+        and "DeleteObject(" in border_rs
+        and "pending_invalidate" in border_rs
+        and "WM_WINDOWPOSCHANGED" in border_rs,
+        "border.rs/border_manager/mod.rs must heap-own Border via Arc/BorderHandle and replay pending_invalidate on WM_WINDOWPOSCHANGED",
     ))
     guards.append((
         "B2: Floating-window external drag detection (floating_window_rects in Workspace, MoveResizeEnd, State::has_been_modified)",
