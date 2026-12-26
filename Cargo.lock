@@ -3451,7 +3451,6 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json_lenient",
- "serde_yaml 0.9.34+deprecated",
  "strum",
  "tracing",
  "windows 0.62.2",

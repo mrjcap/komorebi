@@ -45,6 +45,8 @@ pub enum MonitorNotification {
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(true);
+static SESSION_LOCKED: AtomicBool = AtomicBool::new(false);
+static SYSTEM_SUSPENDED: AtomicBool = AtomicBool::new(false);
 
 /// Timestamp (epoch millis) of the last DisplayConnectionChange notification.
 /// Used to suppress OS-initiated window minimizes during transient display events.
@@ -250,7 +252,7 @@ where
     let receiver = event_rx();
 
     'receiver: for notification in receiver {
-        match evaluate_active_gate(&ACTIVE, notification) {
+        match evaluate_pause_gate(&SESSION_LOCKED, &SYSTEM_SUSPENDED, &ACTIVE, notification) {
             NotificationAction::Skip => {
                 tracing::debug!(
                     "reconciliator is paused, ignoring notification: {:?}",
@@ -261,7 +263,7 @@ where
             NotificationAction::Process { reactivated } => {
                 if reactivated {
                     tracing::debug!(
-                        "reactivating reconciliator - system has resumed from suspended state or session has been unlocked"
+                        "reactivating reconciliator - system has resumed from suspended state and session is unlocked"
                     );
                     border_manager::send_notification(None);
                 }
@@ -277,9 +279,8 @@ where
         match notification {
             MonitorNotification::EnteringSuspendedState | MonitorNotification::SessionLocked => {
                 tracing::debug!(
-                    "deactivating reconciliator until system resumes from suspended state or session is unlocked"
+                    "deactivating reconciliator until system resumes from suspended state and session is unlocked"
                 );
-                ACTIVE.store(false, Ordering::SeqCst);
             }
             MonitorNotification::WorkAreaChanged => {
                 tracing::debug!("handling work area changed notification");
@@ -406,7 +407,10 @@ where
                 }
 
                 // Handle potential monitor removal with verification
-                let attached_devices = if initial_monitor_count > attached_devices.len() {
+                let pre_sleep_monitors = snapshot_monitor_identities(wm.monitors());
+                let attached_devices = if initial_monitor_count > attached_devices.len()
+                    || !disconnected_monitor_indices(wm.monitors(), &attached_devices).is_empty()
+                {
                     tracing::info!(
                         "potential monitor removal detected ({initial_monitor_count} vs {}), verifying in 3s",
                         attached_devices.len()
@@ -418,6 +422,13 @@ where
 
                     // Wait 3 seconds for display state to stabilize
                     std::thread::sleep(std::time::Duration::from_secs(3));
+
+                    if SESSION_LOCKED.load_consume() || SYSTEM_SUSPENDED.load_consume() {
+                        tracing::debug!(
+                            "reconciliator paused during 3s removal verification sleep, aborting"
+                        );
+                        continue 'receiver;
+                    }
 
                     // Re-query the Win32 display APIs
                     let re_queried_devices = match attached_display_devices(display_provider) {
@@ -435,11 +446,11 @@ where
                         re_queried_devices.len()
                     );
 
-                    // If monitors are back, the removal was transient (spurious event)
-                    // Still try to restore state since windows might have been minimized
-                    match classify_removal_verification(
-                        initial_monitor_count,
-                        re_queried_devices.len(),
+                    // Verify by display identity, not just count, so swapping monitors
+                    // during the 3s sleep is never misclassified as transient.
+                    match classify_removal_verification_by_identity(
+                        &pre_sleep_monitors,
+                        &re_queried_devices,
                     ) {
                         RemovalVerificationOutcome::SkipEmpty => {
                             tracing::debug!(
@@ -651,9 +662,20 @@ where
                         );
                     }
 
+                    let pre_removal_monitors = snapshot_monitor_identities(wm.monitors());
+                    let pre_removal_focused_idx = wm.focused_monitor_idx();
+
                     finalize_monitor_removal_state(&mut wm, &newly_removed_displays);
 
-                    clamp_focused_monitor_after_removal(&mut wm)?;
+                    if let Some(remapped_idx) = remap_focused_monitor_index(
+                        &pre_removal_monitors,
+                        pre_removal_focused_idx,
+                        wm.monitors(),
+                    ) {
+                        wm.focus_monitor(remapped_idx)?;
+                    } else {
+                        clamp_focused_monitor_after_removal(&mut wm)?;
+                    }
 
                     let post_removal_monitor_count = wm.monitors().len();
 
@@ -681,6 +703,8 @@ where
                     .cloned()
                     .collect::<Vec<_>>();
                 let post_removal_monitors = snapshot_monitor_identities(wm.monitors());
+                let pre_addition_focused_idx = wm.focused_monitor_idx();
+                let pre_addition_focused_workspace_idx = wm.focused_workspace_idx().ok();
 
                 // Check for and add any new monitors that may have been plugged in
                 // Monitor and display index preferences get applied in this function
@@ -705,8 +729,15 @@ where
                     let known_hwnds = wm.known_hwnds.clone();
                     let offset = wm.work_area_offset;
                     let mouse_follows_focus = wm.mouse_follows_focus;
-                    let focused_monitor_idx = wm.focused_monitor_idx();
-                    let focused_workspace_idx = wm.focused_workspace_idx()?;
+                    let remapped_focused_monitor_idx = remap_focused_monitor_index(
+                        &post_removal_monitors,
+                        pre_addition_focused_idx,
+                        wm.monitors(),
+                    );
+                    let had_surviving_focus =
+                        !post_removal_monitors.is_empty() && remapped_focused_monitor_idx.is_some();
+                    let focused_monitor_idx =
+                        remapped_focused_monitor_idx.unwrap_or_else(|| wm.focused_monitor_idx());
 
                     // Look in the updated state for new monitors
                     for (i, m) in wm.monitors_mut().iter_mut().enumerate() {
@@ -911,10 +942,16 @@ where
 
                     wm.update_known_hwnds();
 
-                    // Refocus the previously focused monitor since the code above might
-                    // steal the focus away.
+                    // Refocus the previously focused monitor (remapped by identity) since
+                    // adding/hydrating monitors above might have shifted indices or stolen focus.
                     wm.focus_monitor(focused_monitor_idx)?;
-                    wm.focus_workspace(focused_workspace_idx)?;
+                    if had_surviving_focus
+                        && let Some(focused_workspace_idx) = pre_addition_focused_workspace_idx
+                    {
+                        wm.focus_workspace(focused_workspace_idx)?;
+                    } else if let Ok(restored_ws_idx) = wm.focused_workspace_idx() {
+                        wm.focus_workspace(restored_ws_idx)?;
+                    }
                 }
 
                 let final_count = wm.monitors().len();
@@ -947,6 +984,7 @@ enum NotificationAction {
     Process { reactivated: bool },
 }
 
+#[allow(dead_code)]
 fn evaluate_active_gate(
     active: &AtomicBool,
     notification: MonitorNotification,
@@ -954,8 +992,7 @@ fn evaluate_active_gate(
     if !active.load_consume() {
         if matches!(
             notification,
-            MonitorNotification::ResumingFromSuspendedState
-                | MonitorNotification::SessionUnlocked
+            MonitorNotification::ResumingFromSuspendedState | MonitorNotification::SessionUnlocked
         ) {
             active.store(true, Ordering::SeqCst);
             return NotificationAction::Process { reactivated: true };
@@ -966,6 +1003,46 @@ fn evaluate_active_gate(
     NotificationAction::Process { reactivated: false }
 }
 
+fn evaluate_pause_gate(
+    session_locked: &AtomicBool,
+    system_suspended: &AtomicBool,
+    active: &AtomicBool,
+    notification: MonitorNotification,
+) -> NotificationAction {
+    let was_paused = session_locked.load_consume() || system_suspended.load_consume();
+
+    match notification {
+        MonitorNotification::SessionLocked => {
+            session_locked.store(true, Ordering::SeqCst);
+            active.store(false, Ordering::SeqCst);
+            return NotificationAction::Skip;
+        }
+        MonitorNotification::EnteringSuspendedState => {
+            system_suspended.store(true, Ordering::SeqCst);
+            active.store(false, Ordering::SeqCst);
+            return NotificationAction::Skip;
+        }
+        MonitorNotification::SessionUnlocked => {
+            session_locked.store(false, Ordering::SeqCst);
+        }
+        MonitorNotification::ResumingFromSuspendedState => {
+            system_suspended.store(false, Ordering::SeqCst);
+        }
+        _ => {}
+    }
+
+    let now_paused = session_locked.load_consume() || system_suspended.load_consume();
+    active.store(!now_paused, Ordering::SeqCst);
+
+    if now_paused {
+        NotificationAction::Skip
+    } else {
+        NotificationAction::Process {
+            reactivated: was_paused,
+        }
+    }
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 enum RemovalVerificationOutcome {
     Transient,
@@ -973,6 +1050,7 @@ enum RemovalVerificationOutcome {
     ConfirmRemoval,
 }
 
+#[allow(dead_code)]
 fn classify_removal_verification(
     initial_monitor_count: usize,
     re_queried_devices_len: usize,
@@ -984,6 +1062,48 @@ fn classify_removal_verification(
     } else {
         RemovalVerificationOutcome::ConfirmRemoval
     }
+}
+
+fn classify_removal_verification_by_identity(
+    expected_devices: &[(isize, String, String)],
+    re_queried_devices: &[Monitor],
+) -> RemovalVerificationOutcome {
+    if re_queried_devices.is_empty() {
+        return RemovalVerificationOutcome::SkipEmpty;
+    }
+
+    let all_present = expected_devices.iter().all(|(id, device_id, name)| {
+        re_queried_devices.iter().any(|attached| {
+            attached.id == *id
+                || same_device((&attached.device_id, &attached.name), (device_id, name))
+        })
+    });
+
+    if all_present {
+        RemovalVerificationOutcome::Transient
+    } else {
+        RemovalVerificationOutcome::ConfirmRemoval
+    }
+}
+
+fn remap_focused_monitor_index(
+    prev_monitors: &[(isize, String, String)],
+    prev_focused_idx: usize,
+    new_monitors: &std::collections::VecDeque<Monitor>,
+) -> Option<usize> {
+    if new_monitors.is_empty() {
+        return None;
+    }
+
+    if let Some((old_id, old_device_id, old_name)) = prev_monitors.get(prev_focused_idx)
+        && let Some(new_idx) = new_monitors.iter().position(|m| {
+            m.id == *old_id && same_device((&m.device_id, &m.name), (old_device_id, old_name))
+        })
+    {
+        return Some(new_idx);
+    }
+
+    Some(0)
 }
 
 fn clamp_focused_monitor_after_removal(wm: &mut WindowManager) -> color_eyre::Result<()> {
@@ -1001,12 +1121,31 @@ fn remove_empty_containers(
     empty_containers: Vec<usize>,
     focused_container_idx: usize,
 ) {
+    let mut removed_before_focus = 0usize;
+    let mut removed_focused = false;
+
     for empty_idx in empty_containers.into_iter().rev() {
         if empty_idx == focused_container_idx {
+            removed_focused = true;
             workspace.remove_container(empty_idx);
         } else {
+            if empty_idx < focused_container_idx {
+                removed_before_focus += 1;
+            }
             workspace.remove_container_by_idx(empty_idx);
         }
+    }
+
+    let remaining = workspace.containers().len();
+    if remaining == 0 {
+        workspace.focus_container(0);
+    } else if !removed_focused {
+        let adjusted = focused_container_idx
+            .saturating_sub(removed_before_focus)
+            .min(remaining - 1);
+        workspace.focus_container(adjusted);
+    } else if workspace.focused_container_idx() >= remaining {
+        workspace.focus_container(remaining - 1);
     }
 }
 
@@ -1795,8 +1934,8 @@ mod tests {
         use crate::config_generation::IdWithIdentifier;
         use crate::config_generation::MatchingRule;
 
-        let make_rule = |monitor_index: usize, app: &str, initial_only: bool| {
-            WorkspaceMatchingRule {
+        let make_rule =
+            |monitor_index: usize, app: &str, initial_only: bool| WorkspaceMatchingRule {
                 monitor_index,
                 workspace_index: 0,
                 matching_rule: MatchingRule::Simple(IdWithIdentifier {
@@ -1805,8 +1944,7 @@ mod tests {
                     matching_strategy: None,
                 }),
                 initial_only,
-            }
-        };
+            };
 
         let m0 = display(10, "DISPLAY1", "DEV-0", Some("SERIAL-0"));
         let m1 = display(20, "DISPLAY2", "DEV-1", Some("SERIAL-1"));
@@ -1910,5 +2048,115 @@ mod tests {
         reindex_workspace_matching_rules_after_addition(&mut rules, &snapshot, &post_addition);
 
         assert_eq!(rules[0].monitor_index, 0);
+    }
+
+    #[test]
+    fn lamport_replay_pause_gate_separates_lock_and_suspend() {
+        let locked = AtomicBool::new(false);
+        let suspended = AtomicBool::new(false);
+        let active = AtomicBool::new(true);
+
+        assert_eq!(
+            evaluate_pause_gate(
+                &locked,
+                &suspended,
+                &active,
+                MonitorNotification::SessionLocked
+            ),
+            NotificationAction::Skip
+        );
+        assert_eq!(
+            evaluate_pause_gate(
+                &locked,
+                &suspended,
+                &active,
+                MonitorNotification::EnteringSuspendedState
+            ),
+            NotificationAction::Skip
+        );
+        // Resuming from suspend while STILL locked must NOT reactivate reconciliation!
+        assert_eq!(
+            evaluate_pause_gate(
+                &locked,
+                &suspended,
+                &active,
+                MonitorNotification::ResumingFromSuspendedState
+            ),
+            NotificationAction::Skip
+        );
+        assert!(!active.load(Ordering::SeqCst));
+        // Only unlocking after resume reactivates
+        assert_eq!(
+            evaluate_pause_gate(
+                &locked,
+                &suspended,
+                &active,
+                MonitorNotification::SessionUnlocked
+            ),
+            NotificationAction::Process { reactivated: true }
+        );
+        assert!(active.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn lamport_replay_removal_verification_checks_identity_not_count() {
+        let m0 = display(10, "DISPLAY1", "DEV-0", Some("S0"));
+        let m1 = display(20, "DISPLAY2", "DEV-1", Some("S1"));
+        let m2 = display(30, "DISPLAY3", "DEV-2", Some("S2"));
+
+        let pre_sleep = snapshot_monitor_identities(&[m0.clone(), m1]);
+        // Unplug m1 and plug m2: count is still 2, but m1 is gone -> MUST ConfirmRemoval!
+        assert_eq!(
+            classify_removal_verification_by_identity(&pre_sleep, &[m0.clone(), m2]),
+            RemovalVerificationOutcome::ConfirmRemoval
+        );
+        // Empty re-query -> SkipEmpty
+        assert_eq!(
+            classify_removal_verification_by_identity(&pre_sleep, &[]),
+            RemovalVerificationOutcome::SkipEmpty
+        );
+    }
+
+    #[test]
+    fn lamport_replay_focus_remaps_across_removal_and_preferred_insert() {
+        let m0 = display(10, "DISPLAY1", "DEV-0", Some("S0"));
+        let m1 = display(20, "DISPLAY2", "DEV-1", Some("S1"));
+        let m2 = display(30, "DISPLAY3", "DEV-2", Some("S2"));
+
+        // Removal: [m0, m1, m2] with focus on m2 (idx 2); remove m0 -> [m1, m2], focus stays on m2 (idx 1)
+        let before_rm = snapshot_monitor_identities(&[m0.clone(), m1.clone(), m2.clone()]);
+        let after_rm = std::collections::VecDeque::from([m1.clone(), m2.clone()]);
+        assert_eq!(
+            remap_focused_monitor_index(&before_rm, 2, &after_rm),
+            Some(1)
+        );
+
+        // Preferred-index insert: [m1] focused (idx 0); insert m0 at slot 0 -> [m0, m1], focus moves to idx 1 (m1)
+        let before_add = snapshot_monitor_identities(std::slice::from_ref(&m1));
+        let after_add = std::collections::VecDeque::from([m0, m1]);
+        assert_eq!(
+            remap_focused_monitor_index(&before_add, 0, &after_add),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn lamport_replay_remove_empty_containers_keeps_focus_in_bounds() {
+        let mut ws = Workspace::default();
+        let empty0 = crate::container::Container::default();
+        let empty1 = crate::container::Container::default();
+        let mut live2 = crate::container::Container::default();
+        live2
+            .windows_mut()
+            .push_back(crate::window::Window::from(5001));
+        ws.containers_mut().push_back(empty0);
+        ws.containers_mut().push_back(empty1);
+        ws.containers_mut().push_back(live2);
+        ws.focus_container(2);
+
+        remove_empty_containers(&mut ws, vec![0, 1], 2);
+        assert_eq!(ws.containers().len(), 1);
+        assert_eq!(ws.focused_container_idx(), 0);
+        assert!(ws.focused_container().is_some());
     }
 }

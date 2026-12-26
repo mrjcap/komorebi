@@ -422,8 +422,10 @@ impl WindowsApi {
             if let Some(next_usr_idx) = available_usr_idxs.first() {
                 monitor_usr_idx_map.insert(*next_usr_idx, i);
                 available_usr_idxs.remove(0);
-            } else if let Some(idx) = monitor_usr_idx_map.keys().max() {
-                monitor_usr_idx_map.insert(*idx, i);
+            } else if let Some(idx) = monitor_usr_idx_map.keys().max().copied() {
+                monitor_usr_idx_map.insert(idx + 1, i);
+            } else {
+                monitor_usr_idx_map.insert(0, i);
             }
         }
 

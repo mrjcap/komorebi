@@ -132,6 +132,9 @@ fn monitor_state_eq(snapshot: &Monitor, live: &Monitor) -> bool {
 impl State {
     pub fn has_been_modified(&self, wm: &WindowManager) -> bool {
         if self.is_paused != wm.is_paused
+            || self.resize_delta != wm.resize_delta
+            || self.monitor_usr_idx_map != wm.monitor_usr_idx_map
+            || self.virtual_desktop_id != wm.virtual_desktop_id
             || self.new_window_behaviour != wm.window_management_behaviour.current_behaviour
             || self.float_override != wm.window_management_behaviour.float_override
             || self.cross_monitor_move_behaviour != wm.cross_monitor_move_behaviour

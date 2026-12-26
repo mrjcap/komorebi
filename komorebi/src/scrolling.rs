@@ -354,7 +354,9 @@ impl Workspace {
         }
 
         if !self.containers().is_empty() {
-            let clamped = self.focused_container_idx().min(self.containers().len() - 1);
+            let clamped = self
+                .focused_container_idx()
+                .min(self.containers().len() - 1);
             self.focus_container(clamped);
             return true;
         }

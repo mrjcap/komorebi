@@ -659,10 +659,16 @@ impl WindowManager {
             }
         }
 
-        // Only retain operations where the target is not the current workspace
-        to_move.retain(|op| !op.is_target(focused_monitor_idx, focused_workspace_idx));
-        // Only retain operations where the rule has not already been enforced
-        to_move.retain(|op| !op.is_enforced());
+        // Validate and deduplicate per-HWND operations before mutating any workspace,
+        // so duplicate matching rules or out-of-bounds target monitors never drop windows.
+        let monitor_count = self.monitors().len();
+        let mut seen_hwnds = HashSet::new();
+        to_move.retain(|op| {
+            !op.is_target(focused_monitor_idx, focused_workspace_idx)
+                && !op.is_enforced()
+                && op.target_monitor_idx < monitor_count
+                && seen_hwnds.insert(op.hwnd)
+        });
 
         let mut should_update_focused_workspace = false;
 
@@ -2886,6 +2892,8 @@ impl WindowManager {
         *container.windows_mut() = workspace_hwnds;
         *workspace.containers_mut() = VecDeque::from([container]);
         workspace.resize_dimensions = vec![None];
+        workspace.preselected_container_idx = None;
+        workspace.promotion_swap_container_idx = None;
         workspace.focus_container(0);
 
         if let Some(hwnd) = focused_hwnd
@@ -3102,7 +3110,10 @@ impl WindowManager {
             Layout::Custom(custom) => custom.first_container_idx(custom.primary_idx().unwrap_or(0)),
         };
 
-        workspace.focus_container(target_idx);
+        let len = workspace.containers().len();
+        if len > 0 {
+            workspace.focus_container(target_idx.min(len - 1));
+        }
         self.update_focused_workspace(self.mouse_follows_focus, true)
     }
 
@@ -6389,7 +6400,12 @@ mod tests {
 
         // Must not underflow (0usize - 1) and must advance focus to index 1
         let _ = wm.focus_floating_window_in_cycle_direction(CycleDirection::Next);
-        assert_eq!(wm.focused_workspace().unwrap().focused_floating_window_idx(), 1);
+        assert_eq!(
+            wm.focused_workspace()
+                .unwrap()
+                .focused_floating_window_idx(),
+            1
+        );
     }
 
     #[test]
@@ -6417,7 +6433,9 @@ mod tests {
         assert_eq!(wm.focused_workspace().unwrap().focused_container_idx(), 0);
 
         // Remove container 1 -> promotion_swap_container_idx must not remain OOB
-        wm.focused_workspace_mut().unwrap().remove_container_by_idx(1);
+        wm.focused_workspace_mut()
+            .unwrap()
+            .remove_container_by_idx(1);
         assert_eq!(
             wm.focused_workspace().unwrap().promotion_swap_container_idx,
             None
@@ -6434,7 +6452,9 @@ mod tests {
         wm.focused_workspace_mut()
             .unwrap()
             .add_container_to_back(make_container_with_hwnd(30));
-        wm.focused_workspace_mut().unwrap().promotion_swap_container_idx = Some(99);
+        wm.focused_workspace_mut()
+            .unwrap()
+            .promotion_swap_container_idx = Some(99);
         wm.focused_workspace_mut().unwrap().focus_container(0);
         wm.promote_container_swap().unwrap();
         assert_eq!(

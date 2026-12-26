@@ -190,10 +190,12 @@ impl WindowManagerEvent {
                 // [yatta\src\windows_event.rs:110] event = 32780 ObjectNameChange
                 // [yatta\src\windows_event.rs:110] event = 32779 ObjectLocationChange
 
+                // Canonical lock order: REGEX_IDENTIFIERS before OBJECT_NAME_CHANGE_ON_LAUNCH
+                // (matches static_config::apply_globals to prevent AB-BA deadlock).
+                let regex_identifiers = REGEX_IDENTIFIERS.lock();
                 let object_name_change_on_launch = OBJECT_NAME_CHANGE_ON_LAUNCH.lock();
                 let object_name_change_title_ignore_list =
                     OBJECT_NAME_CHANGE_TITLE_IGNORE_LIST.lock();
-                let regex_identifiers = REGEX_IDENTIFIERS.lock();
 
                 let title = &window.title().ok()?;
                 let exe_name = &window.exe().ok()?;

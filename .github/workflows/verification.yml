@@ -1,0 +1,64 @@
+name: Formal and Operational Verification
+
+on:
+  pull_request:
+    branches:
+      - "*"
+  push:
+    branches:
+      - master
+      - "audit/**"
+      - "fix/**"
+      - "perf/**"
+  schedule:
+    - cron: "0 4 * * 1" # Weekly Monday 04:00 UTC contract parity & drift check
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  formal-tla-and-guards:
+    name: TLA+ Model Checking (v1.7.4) & Code Conformance Guards
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Download pinned tla2tools.jar v1.7.4
+        run: |
+          mkdir -p "$HOME/.tla"
+          curl -fsSL -o "$HOME/.tla/tla2tools.jar" \
+            "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
+      - name: Run TLA+ safety, deadlock, liveness, buggy controls, code guards & drift
+        run: python3 spec/verify.py --tlc --verify-code --drift
+
+  rust-operational-e2e:
+    name: Rust Tests, Clippy, Counterexample Replays & Live UDS E2E
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install stable --profile minimal
+      - run: rustup component add --toolchain stable-x86_64-pc-windows-msvc clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Workspace unit, deadlock_detection & counterexample replay tests
+        run: |
+          cargo test --workspace
+          cargo test -p komorebi --features deadlock_detection --lib runtime_perf_tests
+          python spec/verify.py --replay-bug
+      - name: Live UDS IPC & compiled komorebic CLI E2E contract parity
+        run: python spec/verify.py --e2e

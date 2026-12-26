@@ -1093,12 +1093,8 @@ impl Workspace {
     }
 
     pub fn promote_container(&mut self) -> eyre::Result<()> {
-        let focused_idx = self.focused_container_idx();
-        let container = self
-            .containers_mut()
-            .remove_respecting_locks(focused_idx)
-            .ok_or_eyre("there is no container")?;
-
+        // Resolve primary_idx BEFORE removing the focused container so an error
+        // (e.g. Custom layout with no primary column) never drops the container.
         let primary_idx = match &self.layout {
             Layout::Default(_) => 0,
             Layout::Custom(layout) => layout.first_container_idx(
@@ -1108,10 +1104,17 @@ impl Workspace {
             ),
         };
 
+        let focused_idx = self.focused_container_idx();
+        let container = self
+            .containers_mut()
+            .remove_respecting_locks(focused_idx)
+            .ok_or_eyre("there is no container")?;
+
         let insertion_idx = self
             .containers_mut()
             .insert_respecting_locks(primary_idx, container);
         self.focus_container(insertion_idx);
+        self.sync_preselected_container_idx();
 
         Ok(())
     }
@@ -1124,6 +1127,7 @@ impl Workspace {
     pub fn add_container_to_front(&mut self, container: Container) {
         self.containers_mut().push_front(container);
         self.focus_first_container();
+        self.sync_preselected_container_idx();
     }
 
     // this fn respects locked container indexes - we should use it for pretty much everything
@@ -1250,10 +1254,20 @@ impl Workspace {
 
         if container.windows().is_empty() {
             let container_id = container.id.clone();
+            let prev_focused_idx = self.focused_container_idx();
             self.remove_container_by_idx(container_idx);
 
             if !self.focus_after_scrolling_removal(&container_id) {
-                self.focus_previous_container();
+                if container_idx <= prev_focused_idx {
+                    self.focus_previous_container();
+                } else {
+                    let remaining = self.containers().len();
+                    if remaining == 0 {
+                        self.focus_container(0);
+                    } else if prev_focused_idx >= remaining {
+                        self.focus_container(remaining - 1);
+                    }
+                }
             }
         } else {
             container.load_focused_window();
@@ -1556,6 +1570,14 @@ impl Workspace {
             if monocle_container.windows().is_empty() {
                 self.monocle_container = None;
                 self.monocle_container_restore_idx = None;
+                // Restore sibling containers and floating windows that were hidden
+                // when monocle mode was entered so unmaximizing never leaves them stranded.
+                for c in self.containers() {
+                    c.restore();
+                }
+                for w in self.floating_windows() {
+                    w.restore();
+                }
             } else {
                 monocle_container.load_focused_window();
             }
@@ -1871,17 +1893,18 @@ impl Workspace {
         self.monocle_container = Option::from(container);
         self.monocle_container_restore_idx = Option::from(focused_idx);
         self.layer = WorkspaceLayer::Tiling;
-        self.promotion_swap_container_idx = self.promotion_swap_container_idx.and_then(|swap_idx| {
-            if swap_idx == focused_idx {
-                None
-            } else if swap_idx > focused_idx {
-                Some(swap_idx - 1)
-            } else if swap_idx < self.containers().len() {
-                Some(swap_idx)
-            } else {
-                None
-            }
-        });
+        self.promotion_swap_container_idx =
+            self.promotion_swap_container_idx.and_then(|swap_idx| {
+                if swap_idx == focused_idx {
+                    None
+                } else if swap_idx > focused_idx {
+                    Some(swap_idx - 1)
+                } else if swap_idx < self.containers().len() {
+                    Some(swap_idx)
+                } else {
+                    None
+                }
+            });
         self.focus_previous_container();
         self.sync_preselected_container_idx();
 
@@ -1910,6 +1933,11 @@ impl Workspace {
         // monocle and maximized toggles which take over the whole screen before being reinserted
         // at the same index to respect locked container indexes
         self.containers_mut().insert(restore_idx, container);
+        if restore_idx <= self.resize_dimensions.len() {
+            self.resize_dimensions.insert(restore_idx, None);
+        } else {
+            self.resize_dimensions.push(None);
+        }
         self.focus_container(restore_idx);
         self.focused_container_mut()
             .ok_or_eyre("there is no container")?
@@ -1952,6 +1980,14 @@ impl Workspace {
             if monocle_container.windows().is_empty() {
                 self.monocle_container = None;
                 self.monocle_container_restore_idx = None;
+                // Restore sibling containers and floating windows that were hidden
+                // when monocle mode was entered so unmaximizing never leaves them stranded.
+                for c in self.containers() {
+                    c.restore();
+                }
+                for w in self.floating_windows() {
+                    w.restore();
+                }
             } else {
                 monocle_container.load_focused_window();
             }
@@ -1993,17 +2029,18 @@ impl Workspace {
             if self.resize_dimensions.get(focused_idx).is_some() {
                 self.resize_dimensions.remove(focused_idx);
             }
-            self.promotion_swap_container_idx = self.promotion_swap_container_idx.and_then(|swap_idx| {
-                if swap_idx == focused_idx {
-                    None
-                } else if swap_idx > focused_idx {
-                    Some(swap_idx - 1)
-                } else if swap_idx < self.containers().len() {
-                    Some(swap_idx)
-                } else {
-                    None
-                }
-            });
+            self.promotion_swap_container_idx =
+                self.promotion_swap_container_idx.and_then(|swap_idx| {
+                    if swap_idx == focused_idx {
+                        None
+                    } else if swap_idx > focused_idx {
+                        Some(swap_idx - 1)
+                    } else if swap_idx < self.containers().len() {
+                        Some(swap_idx)
+                    } else {
+                        None
+                    }
+                });
         } else {
             container.load_focused_window();
         }
@@ -2041,6 +2078,11 @@ impl Workspace {
         // monocle and maximized toggles which take over the whole screen before being reinserted
         // at the same index to respect locked container indexes
         self.containers_mut().insert(restore_idx, container);
+        if restore_idx <= self.resize_dimensions.len() {
+            self.resize_dimensions.insert(restore_idx, None);
+        } else {
+            self.resize_dimensions.push(None);
+        }
         self.focus_container(restore_idx);
 
         self.focused_container_mut()

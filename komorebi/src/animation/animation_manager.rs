@@ -65,8 +65,15 @@ impl AnimationManager {
     }
 
     pub fn end_cancel(&mut self, animation_key: &str) {
+        let mut should_remove = false;
         if let Some(animation_state) = self.animations.get_mut(animation_key) {
-            animation_state.pending_cancel_count -= 1;
+            animation_state.pending_cancel_count =
+                animation_state.pending_cancel_count.saturating_sub(1);
+            should_remove =
+                !animation_state.in_progress && animation_state.pending_cancel_count == 0;
+        }
+        if should_remove {
+            self.animations.remove(animation_key);
         }
     }
 

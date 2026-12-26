@@ -244,8 +244,8 @@ impl AnimationEngine {
                 }
             });
 
-            let target_frame_time =
-                Duration::from_millis(1000 / ANIMATION_FPS.load(Ordering::Relaxed));
+            let fps = ANIMATION_FPS.load(Ordering::Relaxed).max(1);
+            let target_frame_time = Duration::from_millis(1000 / fps);
             let animation_start = Instant::now();
 
             let mut stats = FrameStats::default();
@@ -330,11 +330,13 @@ impl AnimationEngine {
         let keys: Vec<String> = animations.iter().map(|(a, _)| a.key.clone()).collect();
 
         for (animation, slot) in animations {
-            drop(slot);
             let key = animation.key;
             let landed_tx = landed_tx.clone();
 
             std::thread::spawn(move || {
+                // Keep the slot guard alive until the final frame and post_render finish
+                // so a newer animation for the same key cannot race with landing cleanup.
+                let _slot = slot;
                 tracing::trace!("landing {key}: drawing the last frame");
                 // limit progress to 1.0 if animation took longer, and process
                 // the animation for 1.0 to set the target position
@@ -838,7 +840,9 @@ mod tests {
 
         let recorded = events.lock().clone();
         assert!(
-            !recorded.iter().any(|e| e == "pre second" || e == "post second"),
+            !recorded
+                .iter()
+                .any(|e| e == "pre second" || e == "post second"),
             "superseded middle generation must never run: {recorded:?}"
         );
         assert!(recorded.iter().any(|e| e == "cancel first"));

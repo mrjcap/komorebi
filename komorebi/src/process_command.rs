@@ -10,6 +10,7 @@ use std::fs::OpenOptions;
 use std::io::BufRead;
 use std::io::BufReader;
 use std::io::Read;
+use std::io::Write;
 use std::net::TcpListener;
 use std::net::TcpStream;
 use std::num::NonZeroUsize;
@@ -523,7 +524,7 @@ impl WindowManager {
                 let mut workspace_rules = WORKSPACE_MATCHING_RULES.lock();
 
                 workspace_rules.retain(|r| {
-                    r.monitor_index != monitor_idx && r.workspace_index != workspace_idx
+                    r.monitor_index != monitor_idx || r.workspace_index != workspace_idx
                 });
             }
             SocketMessage::ClearNamedWorkspaceRules(ref workspace) => {
@@ -532,7 +533,7 @@ impl WindowManager {
                 {
                     let mut workspace_rules = WORKSPACE_MATCHING_RULES.lock();
                     workspace_rules.retain(|r| {
-                        r.monitor_index != monitor_idx && r.workspace_index != workspace_idx
+                        r.monitor_index != monitor_idx || r.workspace_index != workspace_idx
                     });
                 }
             }
@@ -1456,7 +1457,7 @@ impl WindowManager {
                             .focused_workspace_name()
                             .unwrap_or_else(|| focused_monitor.focused_workspace_idx().to_string())
                     }
-                    StateQuery::Version => build::RUST_VERSION.to_string(),
+                    StateQuery::Version => build::PKG_VERSION.to_string(),
                     StateQuery::FocusedWorkspaceLayout => {
                         let focused_monitor =
                             self.focused_monitor().ok_or_eyre("there is no monitor")?;
@@ -1900,11 +1901,14 @@ if (!(Get-Process komorebi-bar -ErrorAction SilentlyContinue))
                 self.update_focused_workspace(false, false)?;
             }
             SocketMessage::AddSubscriberSocket(ref socket) => {
+                validate_subscriber_socket_name(socket)?;
                 let mut sockets = SUBSCRIPTION_SOCKETS.lock();
                 let socket_path = DATA_DIR.join(socket);
                 sockets.insert(socket.clone(), socket_path);
+                SUBSCRIPTION_SOCKET_OPTIONS.lock().remove(socket);
             }
             SocketMessage::AddSubscriberSocketWithOptions(ref socket, options) => {
+                validate_subscriber_socket_name(socket)?;
                 let mut sockets = SUBSCRIPTION_SOCKETS.lock();
                 let socket_path = DATA_DIR.join(socket);
                 sockets.insert(socket.clone(), socket_path);
@@ -1913,8 +1917,10 @@ if (!(Get-Process komorebi-bar -ErrorAction SilentlyContinue))
                 socket_options.insert(socket.clone(), options);
             }
             SocketMessage::RemoveSubscriberSocket(ref socket) => {
+                validate_subscriber_socket_name(socket)?;
                 let mut sockets = SUBSCRIPTION_SOCKETS.lock();
                 sockets.remove(socket);
+                SUBSCRIPTION_SOCKET_OPTIONS.lock().remove(socket);
             }
             SocketMessage::AddSubscriberPipe(ref subscriber) => {
                 let mut pipes = SUBSCRIPTION_PIPES.lock();
@@ -2161,9 +2167,7 @@ if (!(Get-Process komorebi-bar -ErrorAction SilentlyContinue))
             SocketMessage::ApplicationSpecificConfigurationSchema => {
                 #[cfg(feature = "schemars")]
                 {
-                    let asc = schemars::schema_for!(
-                        Vec<crate::core::config_generation::ApplicationConfiguration>
-                    );
+                    let asc = schemars::schema_for!(crate::asc::ApplicationSpecificConfiguration);
                     let schema = serde_json::to_string_pretty(&asc)?;
 
                     reply.write_all(schema.as_bytes())?;
@@ -2190,8 +2194,8 @@ if (!(Get-Process komorebi-bar -ErrorAction SilentlyContinue))
             SocketMessage::StaticConfigSchema => {
                 #[cfg(feature = "schemars")]
                 {
-                    let socket_message = schemars::schema_for!(SocketMessage);
-                    let schema = serde_json::to_string_pretty(&socket_message)?;
+                    let static_config = schemars::schema_for!(StaticConfig);
+                    let schema = serde_json::to_string_pretty(&static_config)?;
 
                     reply.write_all(schema.as_bytes())?;
                 }
@@ -2262,6 +2266,39 @@ if (!(Get-Process komorebi-bar -ErrorAction SilentlyContinue))
     }
 }
 
+pub fn validate_subscriber_socket_name(name: &str) -> eyre::Result<()> {
+    use std::path::Component;
+    use std::path::Path;
+
+    if name.is_empty() || name.contains(['/', '\\', ':', '\0']) || name == "." || name == ".." {
+        eyre::bail!("invalid subscriber socket name '{name}': must be a plain filename");
+    }
+
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => eyre::bail!("invalid subscriber socket name '{name}': path traversal is forbidden"),
+    }
+}
+
+const fn is_query_message(message: &SocketMessage) -> bool {
+    matches!(
+        message,
+        SocketMessage::State
+            | SocketMessage::GlobalState
+            | SocketMessage::Query(_)
+            | SocketMessage::VisibleWindows
+            | SocketMessage::MonitorInformation
+            | SocketMessage::SessionFloatRules
+            | SocketMessage::GenerateStaticConfig
+            | SocketMessage::DebugWindow(_)
+            | SocketMessage::ApplicationSpecificConfigurationSchema
+            | SocketMessage::NotificationSchema
+            | SocketMessage::SocketSchema
+            | SocketMessage::StaticConfigSchema
+    )
+}
+
 pub fn read_commands_uds(
     wm: &Arc<Mutex<WindowManager>>,
     mut stream: UnixStream,
@@ -2272,7 +2309,17 @@ pub fn read_commands_uds(
     // perhaps whole-json objects for now, but termination is signalled by
     // socket shutdown.
     for line in reader.lines() {
-        let message = SocketMessage::from_str(&line?)?;
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let message = match SocketMessage::from_str(&line) {
+            Ok(msg) => msg,
+            Err(error) => {
+                let _ = stream.write_all(format!("ERR: invalid message: {error}").as_bytes());
+                return Err(error.into());
+            }
+        };
 
         // the fingers of a gesture can be still for longer than a command is waited for, and
         // what they do next is told on this connection: it is closed when they have lifted
@@ -2288,22 +2335,41 @@ pub fn read_commands_uds(
                 tracing::warn!(
                     "could not acquire window manager lock, not processing message: {message}"
                 );
+                if is_query_message(&message) {
+                    let _ = stream.write_all(b"ERR: timed out waiting for window manager lock");
+                }
             }
             Some(mut wm) => {
                 if wm.is_paused {
-                    return match message {
+                    match message {
                         SocketMessage::TogglePause
                         | SocketMessage::State
                         | SocketMessage::GlobalState
-                        | SocketMessage::Stop => Ok(wm.process_command(message, &mut stream)?),
-                        _ => {
-                            tracing::trace!("ignoring while paused");
-                            Ok(())
+                        | SocketMessage::Stop
+                        | SocketMessage::StopIgnoreRestore => {
+                            if let Err(error) = wm.process_command(message.clone(), &mut stream) {
+                                if is_query_message(&message) {
+                                    let _ = stream.write_all(format!("ERR: {error}").as_bytes());
+                                }
+                                return Err(error);
+                            }
                         }
-                    };
+                        other => {
+                            tracing::trace!("ignoring while paused: {other}");
+                            if is_query_message(&other) {
+                                let _ = stream.write_all(b"ERR: komorebi is paused");
+                            }
+                        }
+                    }
+                    continue;
                 }
 
-                wm.process_command(message.clone(), &mut stream)?;
+                if let Err(error) = wm.process_command(message.clone(), &mut stream) {
+                    if is_query_message(&message) {
+                        let _ = stream.write_all(format!("ERR: {error}").as_bytes());
+                    }
+                    return Err(error);
+                }
             }
         }
     }

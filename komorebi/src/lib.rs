@@ -214,10 +214,14 @@ lazy_static! {
             home
         })
     };
-    pub static ref DATA_DIR: PathBuf = dirs::data_local_dir()
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
-        .expect("there is no local data directory")
-        .join("komorebi");
+    pub static ref DATA_DIR: PathBuf = std::env::var_os("KOMOREBI_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            dirs::data_local_dir()
+                .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
+                .expect("there is no local data directory")
+                .join("komorebi")
+        });
     pub static ref AHK_EXE: String = {
         let mut ahk: String = String::from("autohotkey.exe");
 
@@ -360,7 +364,9 @@ pub struct Notification {
 }
 
 pub fn has_subscribers() -> bool {
-    !SUBSCRIPTION_SOCKETS.lock().is_empty() || !SUBSCRIPTION_PIPES.lock().is_empty()
+    let sockets = SUBSCRIPTION_SOCKETS.lock();
+    let pipes = SUBSCRIPTION_PIPES.lock();
+    !sockets.is_empty() || !pipes.is_empty()
 }
 
 pub fn has_filtered_subscribers() -> bool {
@@ -426,7 +432,7 @@ pub fn notify_subscribers(
 
     let is_override_event = is_override_notification_event(&notification.event);
 
-    let options = SUBSCRIPTION_SOCKET_OPTIONS.lock();
+    let mut options = SUBSCRIPTION_SOCKET_OPTIONS.lock();
     let any_socket_needs_send = sockets.keys().any(|socket| {
         let apply_state_filter = options
             .get(socket)
@@ -453,8 +459,15 @@ pub fn notify_subscribers(
         if !apply_state_filter || state_has_been_modified || is_override_event {
             match UnixStream::connect(path) {
                 Ok(mut stream) => {
-                    tracing::debug!("pushed notification to subscriber: {socket}");
-                    stream.write_all(notification.as_bytes())?;
+                    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(500)));
+                    if let Err(error) = stream.write_all(notification.as_bytes()) {
+                        tracing::warn!(
+                            "failed writing notification to subscriber {socket}: {error}; marking stale"
+                        );
+                        stale_sockets.push(socket.clone());
+                    } else {
+                        tracing::debug!("pushed notification to subscriber: {socket}");
+                    }
                 }
                 Err(_) => {
                     stale_sockets.push(socket.clone());
@@ -466,13 +479,7 @@ pub fn notify_subscribers(
     for socket in stale_sockets {
         tracing::warn!("removing stale subscription: {socket}");
         sockets.remove(&socket);
-        let socket_path = DATA_DIR.join(socket);
-        if let Err(error) = std::fs::remove_file(&socket_path) {
-            tracing::error!(
-                "could not remove stale subscriber socket file at {}: {error}",
-                socket_path.display()
-            )
-        }
+        options.remove(&socket);
     }
 
     let mut stale_pipes = vec![];
@@ -482,17 +489,14 @@ pub fn notify_subscribers(
                 tracing::debug!("pushed notification to subscriber: {subscriber}");
             }
             Err(error) => {
-                // ERROR_FILE_NOT_FOUND
-                // 2 (0x2)
-                // The system cannot find the file specified.
-
-                // ERROR_NO_DATA
-                // 232 (0xE8)
-                // The pipe is being closed.
-
-                // Remove the subscription; the process will have to subscribe again
-                if let Some(2 | 232) = error.raw_os_error() {
+                // ERROR_FILE_NOT_FOUND (2), ERROR_BROKEN_PIPE (109),
+                // ERROR_NO_DATA (232), ERROR_PIPE_NOT_CONNECTED (233)
+                if let Some(2 | 109 | 232 | 233) = error.raw_os_error() {
                     stale_pipes.push(subscriber.clone());
+                } else {
+                    tracing::warn!(
+                        "failed writing notification to pipe subscriber {subscriber}: {error}"
+                    );
                 }
             }
         }

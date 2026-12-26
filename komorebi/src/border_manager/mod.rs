@@ -41,6 +41,25 @@ pub static BORDER_OFFSET: AtomicI32 = AtomicI32::new(-1);
 
 pub static BORDER_ENABLED: AtomicBool = AtomicBool::new(true);
 static HAS_ACTIVE_BORDERS: AtomicBool = AtomicBool::new(false);
+static BORDER_WORKER_BUSY: AtomicBool = AtomicBool::new(false);
+
+struct BorderWorkerBusyGuard;
+
+impl BorderWorkerBusyGuard {
+    fn acquire() -> Self {
+        BORDER_WORKER_BUSY.store(true, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for BorderWorkerBusyGuard {
+    fn drop(&mut self) {
+        if let Some(borders) = BORDER_STATE.try_lock() {
+            HAS_ACTIVE_BORDERS.store(!borders.is_empty(), Ordering::Release);
+        }
+        BORDER_WORKER_BUSY.store(false, Ordering::Release);
+    }
+}
 
 lazy_static! {
     pub static ref STYLE: AtomicCell<BorderStyle> = AtomicCell::new(BorderStyle::System);
@@ -219,7 +238,7 @@ pub fn border_look(hwnd: isize) -> Option<BorderLook> {
 }
 
 pub fn window_border(hwnd: isize) -> Option<BorderInfo> {
-    if !BORDER_ENABLED.load(Ordering::Relaxed) {
+    if !BORDER_ENABLED.load(Ordering::Acquire) && !HAS_ACTIVE_BORDERS.load(Ordering::Acquire) {
         return None;
     }
 
@@ -286,7 +305,10 @@ pub(crate) fn take_animated_rect(border: isize) -> Option<crate::core::Rect> {
 }
 
 pub fn send_notification(hwnd: Option<isize>) {
-    if !BORDER_ENABLED.load(Ordering::Relaxed) && !HAS_ACTIVE_BORDERS.load(Ordering::Relaxed) {
+    if !BORDER_ENABLED.load(Ordering::Acquire)
+        && !HAS_ACTIVE_BORDERS.load(Ordering::Acquire)
+        && !BORDER_WORKER_BUSY.load(Ordering::Acquire)
+    {
         return;
     }
 
@@ -416,7 +438,7 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
     tracing::info!("listening");
 
     let receiver = event_rx();
-    event_tx().send(Notification::Update(None))?;
+    let _ = event_tx().try_send(Notification::Update(None));
 
     let mut previous_snapshot = Ring::default();
     let mut previous_pending_move_op = None;
@@ -425,6 +447,7 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
     let mut previous_layer = WorkspaceLayer::default();
 
     'receiver: for notification in receiver {
+        let _busy = BorderWorkerBusyGuard::acquire();
         step("locking the window manager");
         // however this pass ends, `continue` included, the thread is waiting for the next
         let _waiting = Waiting;
@@ -470,7 +493,8 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
                             };
 
                             if let Some(window) = monocle.focused_window().copied()
-                                && let Err(error) = window.set_accent(window_kind_colour(window_kind))
+                                && let Err(error) =
+                                    window.set_accent(window_kind_colour(window_kind))
                             {
                                 tracing::debug!(
                                     "border: failed to set accent for monocle {}: {error}",
@@ -515,7 +539,8 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
                             };
 
                             if let Some(window) = c.focused_window().copied()
-                                && let Err(error) = window.set_accent(window_kind_colour(window_kind))
+                                && let Err(error) =
+                                    window.set_accent(window_kind_colour(window_kind))
                             {
                                 tracing::debug!(
                                     "border: failed to set accent for container {}: {error}",
@@ -560,6 +585,11 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
 
                         // handle the unpause edge case
                         if previous_is_paused && !is_paused {
+                            should_process_notification = true;
+                        }
+
+                        // Never skip teardown when borders are disabled or wm is paused
+                        if !BORDER_ENABLED.load_consume() || is_paused {
                             should_process_notification = true;
                         }
 
@@ -719,7 +749,8 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
                                         tracing::debug!(
                                             "border: failed to read rect for monocle {focused_window_hwnd}: {error}"
                                         );
-                                        let _ = remove_border(&id, &mut borders, &mut windows_borders);
+                                        let _ =
+                                            remove_border(&id, &mut borders, &mut windows_borders);
                                         continue 'monitors;
                                     }
                                 }
@@ -727,7 +758,8 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
                             border.window_rect = rect;
 
                             if new_border {
-                                if let Err(error) = border.set_position(&rect, focused_window_hwnd) {
+                                if let Err(error) = border.set_position(&rect, focused_window_hwnd)
+                                {
                                     tracing::debug!(
                                         "border: failed to position monocle border for {focused_window_hwnd}: {error}"
                                     );
@@ -933,11 +965,13 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
                                     border.request_brush_update();
                                 }
                                 step("putting a border in place");
-                                if let Err(error) = border.set_position(&rect, focused_window_hwnd) {
+                                if let Err(error) = border.set_position(&rect, focused_window_hwnd)
+                                {
                                     tracing::debug!(
                                         "border: failed to position container border for {focused_window_hwnd}: {error}"
                                     );
-                                    let _ = remove_border(&c.id, &mut borders, &mut windows_borders);
+                                    let _ =
+                                        remove_border(&c.id, &mut borders, &mut windows_borders);
                                     continue 'containers;
                                 }
                                 step("invalidating a border");

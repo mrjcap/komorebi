@@ -84,9 +84,14 @@ lazy_static! {
             },
         )
     };
-    static ref DATA_DIR: PathBuf = dirs::data_local_dir()
-        .expect("there is no local data directory")
-        .join("komorebi");
+    static ref DATA_DIR: PathBuf = std::env::var_os("KOMOREBI_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            dirs::data_local_dir()
+                .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
+                .expect("there is no local data directory")
+                .join("komorebi")
+        });
     static ref WHKD_CONFIG_DIR: PathBuf = {
         std::env::var("WHKD_CONFIG_HOME").map_or_else(
             |_| {
@@ -1632,12 +1637,15 @@ enum SubCommand {
     DisableAutostart,
 }
 
-// print_query is a helper that queries komorebi and prints the response.
-// panics on error.
+// print_query is a helper that queries komorebi and prints the response,
+// failing cleanly with a non-zero exit code instead of panicking on errors.
 fn print_query(message: &SocketMessage) {
     match send_query(message) {
         Ok(response) => println!("{response}"),
-        Err(error) => panic!("{}", error),
+        Err(error) => {
+            eprintln!("error: {error}");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -1659,8 +1667,21 @@ fn startup_dir() -> eyre::Result<PathBuf> {
     Ok(startup)
 }
 
-#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn main() -> eyre::Result<()> {
+    // Windows default main thread stack is 1 MB, which overflows in debug builds due to
+    // the large 195-variant `SubCommand` match frame and recursive schemars schema generation.
+    let handle = std::thread::Builder::new()
+        .name("komorebic-main".to_string())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(run_cli)?;
+    match handle.join() {
+        Ok(res) => res,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+fn run_cli() -> eyre::Result<()> {
     let opts: Opts = Opts::parse();
 
     match opts.subcmd {
@@ -1956,12 +1977,13 @@ fn main() -> eyre::Result<()> {
                 let lines: Vec<_> = config_source.lines().collect();
                 let parsed_config = serde_json::from_str::<serde_json::Value>(&config_source);
                 if let Err(serde_error) = &parsed_config {
-                    let line = lines[serde_error.line() - 2];
+                    let line_idx = serde_error.line().saturating_sub(2);
+                    let line = lines.get(line_idx).copied().unwrap_or_default();
 
                     let offset = SourceOffset::from_location(
                         config_source.clone(),
-                        serde_error.line() - 1,
-                        line.len(),
+                        serde_error.line().saturating_sub(1).max(1),
+                        line.len().max(1),
                     );
 
                     let error_string = serde_error.to_string();
@@ -2538,16 +2560,17 @@ fn main() -> eyre::Result<()> {
                 println!("\nRunning komorebi.exe directly for detailed error output\n");
                 if let Some(config) = args.config {
                     if let Ok(output) = Command::new("komorebi.exe")
-                        .arg(format!("'--config=\"{}\"'", config.display()))
+                        .arg("--config")
+                        .arg(&config)
                         .output()
                     {
-                        println!("{}", String::from_utf8(output.stderr)?);
+                        println!("{}", String::from_utf8_lossy(&output.stderr));
                     }
                 } else if let Ok(output) = Command::new("komorebi.exe").output() {
-                    println!("{}", String::from_utf8(output.stderr)?);
+                    println!("{}", String::from_utf8_lossy(&output.stderr));
                 }
 
-                return Ok(());
+                eyre::bail!("komorebi failed to start");
             }
 
             if args.whkd {
@@ -2683,10 +2706,10 @@ if (!(Get-Process masir -ErrorAction SilentlyContinue))
                 "* Read the docs https://lgug2z.github.io/komorebi - Quickly search through all komorebic commands"
             );
 
-            let bar_config = args.config.or_else(|| {
+            let bar_config = {
                 let bar_json = HOME_DIR.join("komorebi.bar.json");
                 bar_json.is_file().then_some(bar_json)
-            });
+            };
 
             if let Some(config) = &static_config {
                 let raw = std::fs::read_to_string(config)?;

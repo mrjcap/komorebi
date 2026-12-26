@@ -131,20 +131,43 @@ impl Connection {
     }
 }
 
+pub fn validate_subscriber_socket_name(name: &str) -> std::io::Result<()> {
+    use std::path::Component;
+    use std::path::Path;
+
+    if name.is_empty() || name.contains(['/', '\\', ':', '\0']) || name == "." || name == ".." {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid subscriber socket name '{name}': must be a plain filename"),
+        ));
+    }
+
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid subscriber socket name '{name}': path traversal is forbidden"),
+        )),
+    }
+}
+
 pub fn send_batch<Q>(messages: impl IntoIterator<Item = Q>) -> std::io::Result<()>
 where
     Q: Borrow<SocketMessage>,
 {
+    let mut msgs = String::new();
+    for m in messages {
+        let m_str = serde_json::to_string(m.borrow())?;
+        msgs.push_str(&m_str);
+        msgs.push('\n');
+    }
+    if msgs.is_empty() {
+        return Ok(());
+    }
     let socket = DATA_DIR.join(KOMOREBI);
     let mut stream = UnixStream::connect(socket)?;
     stream.set_write_timeout(Some(Duration::from_secs(1)))?;
-    let msgs = messages.into_iter().fold(String::new(), |mut s, m| {
-        if let Ok(m_str) = serde_json::to_string(m.borrow()) {
-            s.push_str(&m_str);
-            s.push('\n');
-        }
-        s
-    });
     stream.write_all(msgs.as_bytes())
 }
 
@@ -161,10 +184,21 @@ pub fn send_query(message: &SocketMessage) -> std::io::Result<String> {
     let mut response = String::new();
     reader.read_to_string(&mut response)?;
 
+    if response.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "komorebi closed the query socket without a response",
+        ));
+    }
+    if let Some(err_msg) = response.strip_prefix("ERR: ") {
+        return Err(std::io::Error::other(err_msg.trim().to_string()));
+    }
+
     Ok(response)
 }
 
 pub fn subscribe(name: &str) -> std::io::Result<UnixListener> {
+    validate_subscriber_socket_name(name)?;
     let socket = DATA_DIR.join(name);
 
     match std::fs::remove_file(&socket) {
@@ -179,7 +213,10 @@ pub fn subscribe(name: &str) -> std::io::Result<UnixListener> {
 
     let listener = UnixListener::bind(&socket)?;
 
-    send_message(&SocketMessage::AddSubscriberSocket(name.to_string()))?;
+    if let Err(error) = send_message(&SocketMessage::AddSubscriberSocket(name.to_string())) {
+        let _ = std::fs::remove_file(&socket);
+        return Err(error);
+    }
 
     Ok(listener)
 }
@@ -188,6 +225,7 @@ pub fn subscribe_with_options(
     name: &str,
     options: SubscribeOptions,
 ) -> std::io::Result<UnixListener> {
+    validate_subscriber_socket_name(name)?;
     let socket = DATA_DIR.join(name);
 
     match std::fs::remove_file(&socket) {
@@ -202,10 +240,27 @@ pub fn subscribe_with_options(
 
     let listener = UnixListener::bind(&socket)?;
 
-    send_message(&SocketMessage::AddSubscriberSocketWithOptions(
+    if let Err(error) = send_message(&SocketMessage::AddSubscriberSocketWithOptions(
         name.to_string(),
         options,
-    ))?;
+    )) {
+        let _ = std::fs::remove_file(&socket);
+        return Err(error);
+    }
 
     Ok(listener)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_subscriber_socket_name;
+
+    #[test]
+    fn lamport_replay_client_subscriber_socket_path_traversal_rejected() {
+        assert!(validate_subscriber_socket_name("valid-bar").is_ok());
+        assert!(validate_subscriber_socket_name("../victim.txt").is_err());
+        assert!(validate_subscriber_socket_name("..\\victim.txt").is_err());
+        assert!(validate_subscriber_socket_name("C:\\Windows\\win.ini").is_err());
+        assert!(validate_subscriber_socket_name("").is_err());
+    }
 }

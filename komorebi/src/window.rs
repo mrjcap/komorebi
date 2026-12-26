@@ -1135,9 +1135,9 @@ fn window_is_eligible(
         false
     };
 
-    {
+    let should_sleep = {
         let slow_application_identifiers = SLOW_APPLICATION_IDENTIFIERS.lock();
-        let should_sleep = should_act(
+        should_act(
             title,
             exe_name,
             class,
@@ -1145,13 +1145,20 @@ fn window_is_eligible(
             &slow_application_identifiers,
             &regex_identifiers,
         )
-        .is_some();
+        .is_some()
+    };
 
-        if should_sleep {
-            std::thread::sleep(Duration::from_millis(
-                SLOW_APPLICATION_COMPENSATION_TIME.load(Ordering::SeqCst),
-            ));
-        }
+    drop(titlebars_removed);
+    drop(layered_whitelist);
+    drop(floating_identifiers);
+    drop(manage_identifiers);
+    drop(ignore_identifiers);
+    drop(regex_identifiers);
+
+    if should_sleep {
+        std::thread::sleep(Duration::from_millis(
+            SLOW_APPLICATION_COMPENSATION_TIME.load(Ordering::SeqCst),
+        ));
     }
 
     if (allow_wsl2_gui || allow_titlebar_removed || style.contains(WindowStyle::CAPTION) && ex_style.contains(ExtendedWindowStyle::WINDOWEDGE))
@@ -1187,23 +1194,11 @@ pub fn should_act(
 ) -> Option<MatchingRule> {
     for rule in identifiers.iter().rev() {
         let matched = match rule {
-            MatchingRule::Simple(identifier) => should_act_individual(
-                title,
-                exe_name,
-                class,
-                path,
-                identifier,
-                regex_identifiers,
-            ),
+            MatchingRule::Simple(identifier) => {
+                should_act_individual(title, exe_name, class, path, identifier, regex_identifiers)
+            }
             MatchingRule::Composite(identifiers) => identifiers.iter().all(|identifier| {
-                should_act_individual(
-                    title,
-                    exe_name,
-                    class,
-                    path,
-                    identifier,
-                    regex_identifiers,
-                )
+                should_act_individual(title, exe_name, class, path, identifier, regex_identifiers)
             }),
         };
 
@@ -1495,9 +1490,15 @@ fn migrate_hiding_behaviour_with(
         }
     }
 
-    if matches!(new_behaviour, HidingBehaviour::Cloak | HidingBehaviour::Hide) {
+    if matches!(
+        new_behaviour,
+        HidingBehaviour::Cloak | HidingBehaviour::Hide
+    ) {
         apply(HidingMigrationOp::RecordCloaked(hidden_hwnds));
-    } else if matches!(old_behaviour, HidingBehaviour::Cloak | HidingBehaviour::Hide) {
+    } else if matches!(
+        old_behaviour,
+        HidingBehaviour::Cloak | HidingBehaviour::Hide
+    ) {
         apply(HidingMigrationOp::RecordCloaked(&[]));
     }
 }
@@ -1546,7 +1547,10 @@ mod tests {
             },
         );
 
-        assert_eq!(ops, vec!["restore:10", "cloak:10", "restore:20", "cloak:20"]);
+        assert_eq!(
+            ops,
+            vec!["restore:10", "cloak:10", "restore:20", "cloak:20"]
+        );
         assert_eq!(recorded, vec![vec![10, 20]]);
     }
 
@@ -1572,7 +1576,14 @@ mod tests {
             ]),
         ];
         let regexes = HashMap::new();
-        let matched = should_act("Main Window", "app.exe", "Cls", "C:\\app.exe", &rules, &regexes);
+        let matched = should_act(
+            "Main Window",
+            "app.exe",
+            "Cls",
+            "C:\\app.exe",
+            &rules,
+            &regexes,
+        );
         assert_eq!(matched, Some(rules[1].clone()));
 
         {

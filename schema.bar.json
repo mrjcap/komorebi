@@ -2133,7 +2133,7 @@
       ]
     },
     "BorderImplementation": {
-      "description": "Border style",
+      "description": "Border implementation",
       "oneOf": [
         {
           "description": "Use the adjustable komorebi border implementation",
@@ -3395,7 +3395,7 @@
               "type": "null"
             }
           ],
-          "default": "Blue"
+          "default": "Base0D"
         },
         "auto_select_fill": {
           "description": "Auto select fill colour",
@@ -9063,7 +9063,7 @@
       ]
     },
     "StackbarLabel": {
-      "description": "Starbar label",
+      "description": "Stackbar label",
       "oneOf": [
         {
           "description": "Process name",
@@ -9691,7 +9691,7 @@
           "$ref": "#/$defs/PathBuf"
         },
         "theme_options": {
-          "description": "Specify Light or Dark variant for theme generation",
+          "description": "Theme generation options (variant, accent, contrast)",
           "anyOf": [
             {
               "$ref": "#/$defs/ThemeOptions"
@@ -9699,8 +9699,7 @@
             {
               "type": "null"
             }
-          ],
-          "default": "Dark"
+          ]
         }
       },
       "required": [

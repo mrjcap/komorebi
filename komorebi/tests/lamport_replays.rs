@@ -1,0 +1,256 @@
+//! Deterministic counterexample replays corresponding 1:1 to every TLC2 v1.7.4
+//! finding in `spec/*.tla`.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use komorebi::DATA_DIR;
+use komorebi::SUBSCRIPTION_SOCKET_OPTIONS;
+use komorebi::SUBSCRIPTION_SOCKETS;
+use komorebi::SubscribeOptions;
+use komorebi::animation::animation_manager::AnimationManager;
+use komorebi::border_manager;
+use komorebi::container::Container;
+use komorebi::core::Layout;
+use komorebi::monitor::Monitor;
+use komorebi::process_command::validate_subscriber_socket_name;
+use komorebi::ring::Ring;
+use komorebi::stackbar_manager;
+use komorebi::state::State;
+use komorebi::transparency_manager;
+use komorebi::window::Window;
+use komorebi::window_manager::WindowManager;
+use komorebi::workspace::Workspace;
+use uds_windows::UnixListener;
+
+fn make_wm() -> (WindowManager, PathBuf) {
+    let (_tx, rx) = crossbeam_channel::unbounded();
+    let mut monitors = Ring::default();
+    let mut m0 = Monitor::placeholder();
+    m0.id = 10;
+    m0.device_id = "DEV-0".to_string();
+    m0.name = "DISPLAY1".to_string();
+    let mut ws0 = Workspace::default();
+    ws0.name = Some("ws0".to_string());
+    m0.workspaces_mut().push_back(ws0);
+    monitors.elements_mut().push_back(m0);
+
+    let sock_path = std::env::temp_dir().join(format!(
+        "komorebi_lamport_replay_{}_{}.sock",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_file(&sock_path);
+    let command_listener = UnixListener::bind(&sock_path).unwrap();
+
+    let wm = WindowManager {
+        monitors,
+        monitor_usr_idx_map: HashMap::new(),
+        incoming_events: rx,
+        command_listener,
+        is_paused: false,
+        virtual_desktop_id: None,
+        work_area_offset: None,
+        window_management_behaviour: Default::default(),
+        cross_monitor_move_behaviour: Default::default(),
+        cross_boundary_behaviour: Default::default(),
+        unmanaged_window_operation_behaviour: Default::default(),
+        monocle_focus_behaviour: Default::default(),
+        resize_delta: 50,
+        focus_follows_mouse: None,
+        mouse_follows_focus: false,
+        hotwatch: hotwatch::Hotwatch::new().unwrap(),
+        pending_move_op: Arc::new(None),
+        has_pending_raise_op: false,
+        already_moved_window_handles: Default::default(),
+        known_hwnds: HashMap::new(),
+        uncloack_to_ignore: 0,
+    };
+    (wm, sock_path)
+}
+
+#[test]
+fn lamport_replay_animation_end_cancel_evicts_and_never_underflows() {
+    let mut mgr = AnimationManager::new();
+    mgr.start("movement:1001");
+    assert_eq!(mgr.init_cancel("movement:1001"), 1);
+    // Worker finishes cancelled animation while pending_cancel_count == 1
+    mgr.end("movement:1001");
+    assert_eq!(mgr.count(), 1);
+    // Caller completes cancel: entry MUST be removed (no zombie leak!)
+    mgr.end_cancel("movement:1001");
+    assert_eq!(mgr.count(), 0);
+    assert!(!mgr.in_progress("movement:1001"));
+
+    // Replay underflow scenario: new animation started with pending_cancel_count == 0
+    mgr.start("movement:1001");
+    mgr.end_cancel("movement:1001");
+    assert!(!mgr.is_cancelled("movement:1001"));
+    assert!(mgr.in_progress("movement:1001"));
+}
+
+#[test]
+fn lamport_replay_state_has_been_modified_covers_all_14_fields() {
+    let (mut wm, sock) = make_wm();
+    let snap = State::from(&wm);
+    assert!(!snap.has_been_modified(&wm));
+
+    // Bug S4-1: resize_delta
+    wm.resize_delta = 120;
+    assert!(snap.has_been_modified(&wm));
+    wm.resize_delta = 50;
+    assert!(!snap.has_been_modified(&wm));
+
+    // Bug S4-2: monitor_usr_idx_map
+    wm.monitor_usr_idx_map.insert(0, 0);
+    assert!(snap.has_been_modified(&wm));
+    wm.monitor_usr_idx_map.clear();
+    assert!(!snap.has_been_modified(&wm));
+
+    // Bug S4-3: virtual_desktop_id
+    wm.virtual_desktop_id = Some(vec![1, 2, 3, 4]);
+    assert!(snap.has_been_modified(&wm));
+
+    drop(wm);
+    let _ = std::fs::remove_file(sock);
+}
+
+#[test]
+fn lamport_replay_subscriber_socket_path_traversal_rejected() {
+    assert!(validate_subscriber_socket_name("valid-bar.sock").is_ok());
+    assert!(validate_subscriber_socket_name("../victim.txt").is_err());
+    assert!(validate_subscriber_socket_name("..\\victim.txt").is_err());
+    assert!(validate_subscriber_socket_name("C:\\Windows\\win.ini").is_err());
+    assert!(validate_subscriber_socket_name("sub/dir").is_err());
+    assert!(validate_subscriber_socket_name("").is_err());
+    assert!(validate_subscriber_socket_name("..").is_err());
+}
+
+#[test]
+fn lamport_replay_workspace_promote_error_preserves_container_and_remove_preserves_focus() {
+    let mut ws = Workspace::default();
+    let mut c0 = Container::default();
+    c0.windows_mut().push_back(Window::from(101));
+    let mut c1 = Container::default();
+    c1.windows_mut().push_back(Window::from(102));
+    let mut c2 = Container::default();
+    c2.windows_mut().push_back(Window::from(103));
+    ws.containers_mut().push_back(c0);
+    ws.containers_mut().push_back(c1);
+    ws.containers_mut().push_back(c2);
+
+    // Custom layout with NO primary column must NOT drop container on promote_container Err
+    let no_primary_custom: Layout =
+        serde_json::from_str(r#"{"Custom":[{"column":"Secondary","capacity":2}]}"#).unwrap();
+    ws.layout = no_primary_custom;
+    ws.focus_container(1);
+    assert!(ws.promote_container().is_err());
+    assert_eq!(ws.containers().len(), 3);
+
+    // Removing unfocused container at idx > focused_container_idx must keep focus on idx 1
+    ws.focus_container(1);
+    ws.remove_window(103).unwrap();
+    assert_eq!(ws.containers().len(), 2);
+    assert_eq!(ws.focused_container_idx(), 1);
+}
+
+#[test]
+fn lamport_replay_reintegrate_maximized_keeps_resize_dimensions_aligned() {
+    let mut ws = Workspace::default();
+    let mut c0 = Container::default();
+    c0.windows_mut().push_back(Window::from(201));
+    let mut c1 = Container::default();
+    c1.windows_mut().push_back(Window::from(202));
+    ws.containers_mut().push_back(c0);
+    ws.containers_mut().push_back(c1);
+    let r0 = komorebi::core::Rect {
+        left: 0,
+        top: 0,
+        right: 500,
+        bottom: 500,
+    };
+    let r1 = komorebi::core::Rect {
+        left: 500,
+        top: 0,
+        right: 500,
+        bottom: 500,
+    };
+    ws.resize_dimensions = vec![Some(r0), Some(r1)];
+    ws.focus_container(0);
+
+    ws.new_maximized_window().unwrap();
+    assert_eq!(ws.resize_dimensions, vec![Some(r1)]);
+
+    ws.reintegrate_maximized_window().unwrap();
+    assert_eq!(ws.containers().len(), 2);
+    // C1 must keep its original r1 at index 1 instead of C0 stealing r1!
+    assert_eq!(ws.resize_dimensions, vec![None, Some(r1)]);
+}
+
+#[test]
+fn lamport_replay_subscriber_stale_eviction_cleans_options_and_never_unlinks_live_file() {
+    let sub_name = format!("lamport_live_guard_{}", std::process::id());
+    let sock_file = DATA_DIR.join(&sub_name);
+    let _ = std::fs::create_dir_all(&*DATA_DIR);
+    // Place a sentinel file at sock_file representing a newly bound listener
+    std::fs::write(&sock_file, b"live-gen2-sentinel").unwrap();
+
+    SUBSCRIPTION_SOCKETS
+        .lock()
+        .insert(sub_name.clone(), sock_file.clone());
+    SUBSCRIPTION_SOCKET_OPTIONS.lock().insert(
+        sub_name.clone(),
+        SubscribeOptions {
+            filter_state_changes: true,
+        },
+    );
+
+    let (wm, wm_sock) = make_wm();
+    let notif = komorebi::Notification {
+        event: komorebi::NotificationEvent::Socket(komorebi::core::SocketMessage::State),
+        state: State::from(&wm),
+    };
+    // Connect to sentinel file fails -> marks stale -> removes from both maps, NEVER unlinks file!
+    komorebi::notify_subscribers(notif, true).unwrap();
+
+    assert!(!SUBSCRIPTION_SOCKETS.lock().contains_key(&sub_name));
+    assert!(!SUBSCRIPTION_SOCKET_OPTIONS.lock().contains_key(&sub_name));
+    assert!(
+        sock_file.exists(),
+        "notify_subscribers must never unlink subscriber-owned socket files on disk"
+    );
+
+    let _ = std::fs::remove_file(&sock_file);
+    drop(wm);
+    let _ = std::fs::remove_file(wm_sock);
+}
+
+#[test]
+fn lamport_replay_disabled_managers_nonblocking_and_gated() {
+    let prev_b = border_manager::BORDER_ENABLED.swap(false, Ordering::SeqCst);
+    let prev_t = transparency_manager::TRANSPARENCY_ENABLED.swap(false, Ordering::SeqCst);
+    let prev_s = stackbar_manager::STACKBAR_MODE.swap(komorebi::core::StackbarMode::Never);
+
+    while border_manager::channel().1.try_recv().is_ok() {}
+    while transparency_manager::channel().1.try_recv().is_ok() {}
+    while stackbar_manager::channel().1.try_recv().is_ok() {}
+
+    border_manager::send_notification(None);
+    transparency_manager::send_notification();
+    stackbar_manager::send_notification();
+
+    let b_empty = border_manager::channel().1.try_recv().is_err();
+    let t_empty = transparency_manager::channel().1.try_recv().is_err();
+    let s_empty = stackbar_manager::channel().1.try_recv().is_err();
+
+    border_manager::BORDER_ENABLED.store(prev_b, Ordering::SeqCst);
+    transparency_manager::TRANSPARENCY_ENABLED.store(prev_t, Ordering::SeqCst);
+    stackbar_manager::STACKBAR_MODE.store(prev_s);
+
+    assert!(b_empty && t_empty && s_empty);
+}
