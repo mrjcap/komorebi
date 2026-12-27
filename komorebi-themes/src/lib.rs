@@ -643,7 +643,7 @@ pub struct KomobarThemeCustom {
     pub colours: Box<Base16ColourPalette>,
     /// Accent colour
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "schemars", schemars(extend("default" = CatppuccinValue::Blue)))]
+    #[cfg_attr(feature = "schemars", schemars(extend("default" = Base16Value::Base0D)))]
     pub accent: Option<Base16Value>,
     /// Auto select fill colour
     #[serde(skip_serializing_if = "Option::is_none")]

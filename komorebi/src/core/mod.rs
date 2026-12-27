@@ -310,7 +310,7 @@ pub enum StackbarMode {
 
 #[derive(Debug, Copy, Default, Clone, Eq, PartialEq, Display, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-/// Starbar label
+/// Stackbar label
 pub enum StackbarLabel {
     #[default]
     /// Process name
@@ -338,7 +338,7 @@ pub enum BorderStyle {
     Default, Copy, Clone, Debug, Eq, PartialEq, Display, Serialize, Deserialize, ValueEnum,
 )]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-/// Border style
+/// Border implementation
 pub enum BorderImplementation {
     #[default]
     /// Use the adjustable komorebi border implementation

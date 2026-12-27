@@ -34,6 +34,26 @@ pub static STACKBAR_LABEL: AtomicCell<StackbarLabel> = AtomicCell::new(StackbarL
 pub static STACKBAR_MODE: AtomicCell<StackbarMode> = AtomicCell::new(StackbarMode::Never);
 
 pub static STACKBAR_TEMPORARILY_DISABLED: AtomicBool = AtomicBool::new(false);
+static HAS_ACTIVE_STACKBARS: AtomicBool = AtomicBool::new(false);
+static STACKBAR_WORKER_BUSY: AtomicBool = AtomicBool::new(false);
+
+struct StackbarWorkerBusyGuard;
+
+impl StackbarWorkerBusyGuard {
+    fn acquire() -> Self {
+        STACKBAR_WORKER_BUSY.store(true, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for StackbarWorkerBusyGuard {
+    fn drop(&mut self) {
+        if let Some(stackbars) = STACKBAR_STATE.try_lock() {
+            HAS_ACTIVE_STACKBARS.store(!stackbars.is_empty(), Ordering::Release);
+        }
+        STACKBAR_WORKER_BUSY.store(false, Ordering::Release);
+    }
+}
 
 lazy_static! {
     pub static ref STACKBAR_STATE: Mutex<HashMap<String, Stackbar>> = Mutex::new(HashMap::new());
@@ -59,6 +79,14 @@ fn event_rx() -> Receiver<Notification> {
 }
 
 pub fn send_notification() {
+    if (matches!(STACKBAR_MODE.load(), StackbarMode::Never)
+        || STACKBAR_TEMPORARILY_DISABLED.load(Ordering::Acquire))
+        && !HAS_ACTIVE_STACKBARS.load(Ordering::Acquire)
+        && !STACKBAR_WORKER_BUSY.load(Ordering::Acquire)
+    {
+        return;
+    }
+
     if event_tx().try_send(Notification).is_err() {
         tracing::warn!("channel is full; dropping notification")
     }
@@ -85,6 +113,7 @@ pub fn listen_for_notifications(wm: Arc<Mutex<WindowManager>>) {
                 }
                 Err(error) => {
                     tracing::warn!("restarting failed thread: {}", error);
+                    std::thread::sleep(std::time::Duration::from_millis(250));
                 }
             }
         }
@@ -257,6 +286,7 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
     let receiver = event_rx();
 
     for _ in receiver {
+        let _busy = StackbarWorkerBusyGuard::acquire();
         let mut stackbars = STACKBAR_STATE.lock();
         let mut stackbars_monitors = STACKBARS_MONITORS.lock();
 
@@ -269,7 +299,7 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
             .enumerate()
             .filter_map(|(monitor_idx, m)| m.focused_workspace_mut().map(|ws| (monitor_idx, ws)));
 
-        sync_stackbars_with(
+        let result = sync_stackbars_with(
             STACKBAR_MODE.load(),
             STACKBAR_TEMPORARILY_DISABLED.load(Ordering::SeqCst),
             workspaces,
@@ -280,7 +310,9 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
                 (hwnd, WindowsApi::is_zoomed(hwnd))
             },
             WindowsApi::window_rect,
-        )?;
+        );
+        HAS_ACTIVE_STACKBARS.store(!stackbars.is_empty(), Ordering::Release);
+        result?;
     }
 
     Ok(())
@@ -338,8 +370,14 @@ mod tests {
         let single = should_have_stackbar(1);
         STACKBAR_MODE.store(prev);
 
-        assert!(!empty, "empty container must never have a stackbar in Always mode");
-        assert!(single, "single-window container should have a stackbar in Always mode");
+        assert!(
+            !empty,
+            "empty container must never have a stackbar in Always mode"
+        );
+        assert!(
+            single,
+            "single-window container should have a stackbar in Always mode"
+        );
     }
 
     #[test]
@@ -384,7 +422,8 @@ mod tests {
         };
 
         let mut ws1 = Workspace::default();
-        ws1.containers_mut().push_back(make_container("m1-stack", &[20, 21]));
+        ws1.containers_mut()
+            .push_back(make_container("m1-stack", &[20, 21]));
 
         let mut stackbars: HashMap<String, FakeStackbar> = HashMap::new();
         let mut stackbars_monitors: HashMap<String, usize> = HashMap::new();
@@ -421,7 +460,8 @@ mod tests {
             ..Workspace::default()
         };
         let mut ws1 = Workspace::default();
-        ws1.containers_mut().push_back(make_container("m1-stack", &[30, 31]));
+        ws1.containers_mut()
+            .push_back(make_container("m1-stack", &[30, 31]));
 
         let mut stackbars: HashMap<String, FakeStackbar> = HashMap::new();
         let mut stackbars_monitors: HashMap<String, usize> = HashMap::new();
@@ -459,7 +499,8 @@ mod tests {
         };
 
         let mut ws1 = Workspace::default();
-        ws1.containers_mut().push_back(make_container("m1-stack", &[50, 51]));
+        ws1.containers_mut()
+            .push_back(make_container("m1-stack", &[50, 51]));
 
         let mut stackbars: HashMap<String, FakeStackbar> = HashMap::new();
         let mut stackbars_monitors: HashMap<String, usize> = HashMap::new();

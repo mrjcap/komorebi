@@ -71,55 +71,227 @@ pub struct State {
     pub virtual_desktop_id: Option<Vec<u8>>,
 }
 
+/// Exhaustive comparison of `Workspace` fields that affect serialized `State` diffs.
+/// Destructuring without `..` turns forgotten-field bugs into compile-time errors.
+fn workspace_state_eq(snapshot: &Workspace, live: &Workspace) -> bool {
+    let Workspace {
+        name: s_name,
+        containers: s_containers,
+        monocle_container: s_monocle_container,
+        monocle_container_restore_idx: s_monocle_restore_idx,
+        maximized_window: s_maximized_window,
+        maximized_window_restore_idx: s_maximized_restore_idx,
+        floating_windows: s_floating_windows,
+        floating_window_rects: s_floating_window_rects,
+        layout: s_layout,
+        layout_options: s_layout_options,
+        layout_rules: s_layout_rules,
+        layout_options_rules: s_layout_options_rules,
+        layout_defaults_cache: s_layout_defaults_cache,
+        work_area_offset_rules: s_work_area_offset_rules,
+        layout_flip: s_layout_flip,
+        workspace_padding: s_workspace_padding,
+        container_padding: s_container_padding,
+        latest_layout: s_latest_layout,
+        resize_dimensions: s_resize_dimensions,
+        tile: s_tile,
+        work_area_offset: s_work_area_offset,
+        apply_window_based_work_area_offset: s_apply_wb_offset,
+        window_container_behaviour: s_wcb,
+        window_container_behaviour_rules: s_wcb_rules,
+        float_override: s_float_override,
+        layer: s_layer,
+        floating_layer_behaviour: s_floating_layer_behaviour,
+        globals: s_globals,
+        wallpaper: s_wallpaper,
+        initial_window_placement_rules: s_initial_placement,
+        // Intentionally stripped in State::from(&wm) or rebuilt lazily
+        workspace_config: _,
+        preselected_container_idx: _,
+        promotion_swap_container_idx: _,
+        scrolling: _,
+    } = snapshot;
+
+    let Workspace {
+        name: l_name,
+        containers: l_containers,
+        monocle_container: l_monocle_container,
+        monocle_container_restore_idx: l_monocle_restore_idx,
+        maximized_window: l_maximized_window,
+        maximized_window_restore_idx: l_maximized_restore_idx,
+        floating_windows: l_floating_windows,
+        floating_window_rects: l_floating_window_rects,
+        layout: l_layout,
+        layout_options: l_layout_options,
+        layout_rules: l_layout_rules,
+        layout_options_rules: l_layout_options_rules,
+        layout_defaults_cache: l_layout_defaults_cache,
+        work_area_offset_rules: l_work_area_offset_rules,
+        layout_flip: l_layout_flip,
+        workspace_padding: l_workspace_padding,
+        container_padding: l_container_padding,
+        latest_layout: l_latest_layout,
+        resize_dimensions: l_resize_dimensions,
+        tile: l_tile,
+        work_area_offset: l_work_area_offset,
+        apply_window_based_work_area_offset: l_apply_wb_offset,
+        window_container_behaviour: l_wcb,
+        window_container_behaviour_rules: l_wcb_rules,
+        float_override: l_float_override,
+        layer: l_layer,
+        floating_layer_behaviour: l_floating_layer_behaviour,
+        globals: l_globals,
+        wallpaper: l_wallpaper,
+        initial_window_placement_rules: l_initial_placement,
+        workspace_config: _,
+        preselected_container_idx: _,
+        promotion_swap_container_idx: _,
+        scrolling: _,
+    } = live;
+
+    s_name == l_name
+        && s_containers == l_containers
+        && s_monocle_container == l_monocle_container
+        && s_monocle_restore_idx == l_monocle_restore_idx
+        && s_maximized_window == l_maximized_window
+        && s_maximized_restore_idx == l_maximized_restore_idx
+        && s_floating_windows == l_floating_windows
+        && s_floating_window_rects == l_floating_window_rects
+        && s_layout == l_layout
+        && s_layout_options == l_layout_options
+        && s_layout_rules == l_layout_rules
+        && s_layout_options_rules == l_layout_options_rules
+        && s_layout_defaults_cache == l_layout_defaults_cache
+        && s_work_area_offset_rules == l_work_area_offset_rules
+        && s_layout_flip == l_layout_flip
+        && s_workspace_padding == l_workspace_padding
+        && s_container_padding == l_container_padding
+        && s_latest_layout == l_latest_layout
+        && s_resize_dimensions == l_resize_dimensions
+        && s_tile == l_tile
+        && s_work_area_offset == l_work_area_offset
+        && s_apply_wb_offset == l_apply_wb_offset
+        && s_wcb == l_wcb
+        && s_wcb_rules == l_wcb_rules
+        && s_float_override == l_float_override
+        && s_layer == l_layer
+        && s_floating_layer_behaviour == l_floating_layer_behaviour
+        && s_globals == l_globals
+        && s_wallpaper == l_wallpaper
+        && s_initial_placement == l_initial_placement
+}
+
+/// Exhaustive comparison of `Monitor` fields (without `..`) so new fields cannot be missed.
+fn monitor_state_eq(snapshot: &Monitor, live: &Monitor) -> bool {
+    let Monitor {
+        id: s_id,
+        name: s_name,
+        device: s_device,
+        device_id: s_device_id,
+        serial_number_id: s_serial_number_id,
+        size: s_size,
+        work_area_size: s_work_area_size,
+        work_area_offset: s_work_area_offset,
+        window_based_work_area_offset: s_wb_offset,
+        window_based_work_area_offset_limit: s_wb_limit,
+        workspaces: s_workspaces,
+        last_focused_workspace: s_last_focused_ws,
+        workspace_names: s_workspace_names,
+        container_padding: s_container_padding,
+        workspace_padding: s_workspace_padding,
+        wallpaper: s_wallpaper,
+        floating_layer_behaviour: s_floating_layer_behaviour,
+    } = snapshot;
+
+    let Monitor {
+        id: l_id,
+        name: l_name,
+        device: l_device,
+        device_id: l_device_id,
+        serial_number_id: l_serial_number_id,
+        size: l_size,
+        work_area_size: l_work_area_size,
+        work_area_offset: l_work_area_offset,
+        window_based_work_area_offset: l_wb_offset,
+        window_based_work_area_offset_limit: l_wb_limit,
+        workspaces: l_workspaces,
+        last_focused_workspace: l_last_focused_ws,
+        workspace_names: l_workspace_names,
+        container_padding: l_container_padding,
+        workspace_padding: l_workspace_padding,
+        wallpaper: l_wallpaper,
+        floating_layer_behaviour: l_floating_layer_behaviour,
+    } = live;
+
+    s_id == l_id
+        && s_name == l_name
+        && s_device == l_device
+        && s_device_id == l_device_id
+        && s_serial_number_id == l_serial_number_id
+        && s_size == l_size
+        && s_work_area_size == l_work_area_size
+        && s_work_area_offset == l_work_area_offset
+        && s_wb_offset == l_wb_offset
+        && s_wb_limit == l_wb_limit
+        && s_last_focused_ws == l_last_focused_ws
+        && s_workspace_names == l_workspace_names
+        && s_container_padding == l_container_padding
+        && s_workspace_padding == l_workspace_padding
+        && s_wallpaper == l_wallpaper
+        && s_floating_layer_behaviour == l_floating_layer_behaviour
+        && s_workspaces.focused_idx() == l_workspaces.focused_idx()
+        && s_workspaces.elements().len() == l_workspaces.elements().len()
+        && s_workspaces
+            .elements()
+            .iter()
+            .zip(l_workspaces.elements().iter())
+            .all(|(s, l)| workspace_state_eq(s, l))
+}
+
 impl State {
+    /// Exhaustive comparison of all `State` fields against live `WindowManager` (no `..` wildcard).
     pub fn has_been_modified(&self, wm: &WindowManager) -> bool {
-        let new = Self::from(wm);
+        let Self {
+            monitors,
+            monitor_usr_idx_map,
+            is_paused,
+            resize_delta,
+            new_window_behaviour,
+            float_override,
+            cross_monitor_move_behaviour,
+            monocle_focus_behaviour,
+            unmanaged_window_operation_behaviour,
+            work_area_offset,
+            focus_follows_mouse,
+            mouse_follows_focus,
+            has_pending_raise_op,
+            virtual_desktop_id,
+        } = self;
 
-        if self.monitors != new.monitors {
+        if *is_paused != wm.is_paused
+            || *resize_delta != wm.resize_delta
+            || *monitor_usr_idx_map != wm.monitor_usr_idx_map
+            || *virtual_desktop_id != wm.virtual_desktop_id
+            || *new_window_behaviour != wm.window_management_behaviour.current_behaviour
+            || *float_override != wm.window_management_behaviour.float_override
+            || *cross_monitor_move_behaviour != wm.cross_monitor_move_behaviour
+            || *monocle_focus_behaviour != wm.monocle_focus_behaviour
+            || *unmanaged_window_operation_behaviour != wm.unmanaged_window_operation_behaviour
+            || *work_area_offset != wm.work_area_offset
+            || *focus_follows_mouse != wm.focus_follows_mouse
+            || *mouse_follows_focus != wm.mouse_follows_focus
+            || *has_pending_raise_op != wm.has_pending_raise_op
+            || monitors.focused_idx() != wm.monitors.focused_idx()
+            || monitors.elements().len() != wm.monitors.elements().len()
+        {
             return true;
         }
 
-        if self.is_paused != new.is_paused {
-            return true;
-        }
-
-        if self.new_window_behaviour != new.new_window_behaviour {
-            return true;
-        }
-
-        if self.float_override != new.float_override {
-            return true;
-        }
-
-        if self.cross_monitor_move_behaviour != new.cross_monitor_move_behaviour {
-            return true;
-        }
-
-        if self.monocle_focus_behaviour != new.monocle_focus_behaviour {
-            return true;
-        }
-
-        if self.unmanaged_window_operation_behaviour != new.unmanaged_window_operation_behaviour {
-            return true;
-        }
-
-        if self.work_area_offset != new.work_area_offset {
-            return true;
-        }
-
-        if self.focus_follows_mouse != new.focus_follows_mouse {
-            return true;
-        }
-
-        if self.mouse_follows_focus != new.mouse_follows_focus {
-            return true;
-        }
-
-        if self.has_pending_raise_op != new.has_pending_raise_op {
-            return true;
-        }
-
-        false
+        !monitors
+            .elements()
+            .iter()
+            .zip(wm.monitors.elements().iter())
+            .all(|(snapshot, live)| monitor_state_eq(snapshot, live))
     }
 }
 
@@ -287,6 +459,7 @@ impl From<&WindowManager> for State {
                                 .initial_window_placement_rules
                                 .clone(),
                             scrolling: None,
+                            floating_window_rects: workspace.floating_window_rects.clone(),
                         })
                         .collect::<VecDeque<_>>();
                     ws.focus(monitor.workspaces.focused_idx());

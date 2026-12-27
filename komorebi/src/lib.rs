@@ -191,7 +191,7 @@ lazy_static! {
     ]));
     static ref DUPLICATE_MONITOR_SERIAL_IDS: Arc<RwLock<Vec<String>>> =
         Arc::new(RwLock::new(Vec::new()));
-    static ref SUBSCRIPTION_PIPES: Arc<Mutex<HashMap<String, File>>> =
+    pub static ref SUBSCRIPTION_PIPES: Arc<Mutex<HashMap<String, File>>> =
         Arc::new(Mutex::new(HashMap::new()));
     pub static ref SUBSCRIPTION_SOCKETS: Arc<Mutex<HashMap<String, PathBuf>>> =
         Arc::new(Mutex::new(HashMap::new()));
@@ -214,10 +214,14 @@ lazy_static! {
             home
         })
     };
-    pub static ref DATA_DIR: PathBuf = dirs::data_local_dir()
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
-        .expect("there is no local data directory")
-        .join("komorebi");
+    pub static ref DATA_DIR: PathBuf = std::env::var_os("KOMOREBI_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            dirs::data_local_dir()
+                .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
+                .expect("there is no local data directory")
+                .join("komorebi")
+        });
     pub static ref AHK_EXE: String = {
         let mut ahk: String = String::from("autohotkey.exe");
 
@@ -359,12 +363,30 @@ pub struct Notification {
     pub state: State,
 }
 
-pub fn notify_subscribers(
-    notification: Notification,
-    state_has_been_modified: bool,
-) -> eyre::Result<()> {
-    let is_override_event = matches!(
-        notification.event,
+pub fn has_subscribers() -> bool {
+    let sockets = SUBSCRIPTION_SOCKETS.lock();
+    let pipes = SUBSCRIPTION_PIPES.lock();
+    !sockets.is_empty() || !pipes.is_empty()
+}
+
+pub fn has_filtered_subscribers() -> bool {
+    let sockets = SUBSCRIPTION_SOCKETS.lock();
+    if sockets.is_empty() {
+        return false;
+    }
+    let options = SUBSCRIPTION_SOCKET_OPTIONS.lock();
+    sockets.keys().any(|socket| {
+        options
+            .get(socket)
+            .copied()
+            .unwrap_or_default()
+            .filter_state_changes
+    })
+}
+
+const fn is_override_notification_event(event: &NotificationEvent) -> bool {
+    matches!(
+        event,
         NotificationEvent::Socket(SocketMessage::AddSubscriberSocket(_))
             | NotificationEvent::Socket(SocketMessage::AddSubscriberSocketWithOptions(_, _))
             | NotificationEvent::Socket(SocketMessage::Theme(_))
@@ -372,12 +394,60 @@ pub fn notify_subscribers(
             | NotificationEvent::WindowManager(WindowManagerEvent::TitleUpdate(_, _))
             | NotificationEvent::WindowManager(WindowManagerEvent::Show(_, _))
             | NotificationEvent::WindowManager(WindowManagerEvent::Uncloak(_, _))
-    );
+    )
+}
+
+pub fn has_subscribers_for_event(event: &NotificationEvent, state_has_been_modified: bool) -> bool {
+    let sockets = SUBSCRIPTION_SOCKETS.lock();
+    let pipes = SUBSCRIPTION_PIPES.lock();
+    if !pipes.is_empty() {
+        return true;
+    }
+    if sockets.is_empty() {
+        return false;
+    }
+    let is_override_event = is_override_notification_event(event);
+    if state_has_been_modified || is_override_event {
+        return true;
+    }
+    let options = SUBSCRIPTION_SOCKET_OPTIONS.lock();
+    sockets.keys().any(|socket| {
+        !options
+            .get(socket)
+            .copied()
+            .unwrap_or_default()
+            .filter_state_changes
+    })
+}
+
+pub fn notify_subscribers(
+    notification: Notification,
+    state_has_been_modified: bool,
+) -> eyre::Result<()> {
+    let mut sockets = SUBSCRIPTION_SOCKETS.lock();
+    let mut pipes = SUBSCRIPTION_PIPES.lock();
+    if sockets.is_empty() && pipes.is_empty() {
+        return Ok(());
+    }
+
+    let is_override_event = is_override_notification_event(&notification.event);
+
+    let mut options = SUBSCRIPTION_SOCKET_OPTIONS.lock();
+    let any_socket_needs_send = sockets.keys().any(|socket| {
+        let apply_state_filter = options
+            .get(socket)
+            .copied()
+            .unwrap_or_default()
+            .filter_state_changes;
+        !apply_state_filter || state_has_been_modified || is_override_event
+    });
+
+    if !any_socket_needs_send && pipes.is_empty() {
+        return Ok(());
+    }
 
     let notification = &serde_json::to_string(&notification)?;
     let mut stale_sockets = vec![];
-    let mut sockets = SUBSCRIPTION_SOCKETS.lock();
-    let options = SUBSCRIPTION_SOCKET_OPTIONS.lock();
 
     for (socket, path) in &mut *sockets {
         let apply_state_filter = (*options)
@@ -389,8 +459,15 @@ pub fn notify_subscribers(
         if !apply_state_filter || state_has_been_modified || is_override_event {
             match UnixStream::connect(path) {
                 Ok(mut stream) => {
-                    tracing::debug!("pushed notification to subscriber: {socket}");
-                    stream.write_all(notification.as_bytes())?;
+                    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(500)));
+                    if let Err(error) = stream.write_all(notification.as_bytes()) {
+                        tracing::warn!(
+                            "failed writing notification to subscriber {socket}: {error}; marking stale"
+                        );
+                        stale_sockets.push(socket.clone());
+                    } else {
+                        tracing::debug!("pushed notification to subscriber: {socket}");
+                    }
                 }
                 Err(_) => {
                     stale_sockets.push(socket.clone());
@@ -402,34 +479,24 @@ pub fn notify_subscribers(
     for socket in stale_sockets {
         tracing::warn!("removing stale subscription: {socket}");
         sockets.remove(&socket);
-        let socket_path = DATA_DIR.join(socket);
-        if let Err(error) = std::fs::remove_file(&socket_path) {
-            tracing::error!(
-                "could not remove stale subscriber socket file at {}: {error}",
-                socket_path.display()
-            )
-        }
+        options.remove(&socket);
     }
 
     let mut stale_pipes = vec![];
-    let mut pipes = SUBSCRIPTION_PIPES.lock();
     for (subscriber, pipe) in &mut *pipes {
         match writeln!(pipe, "{notification}") {
             Ok(()) => {
                 tracing::debug!("pushed notification to subscriber: {subscriber}");
             }
             Err(error) => {
-                // ERROR_FILE_NOT_FOUND
-                // 2 (0x2)
-                // The system cannot find the file specified.
-
-                // ERROR_NO_DATA
-                // 232 (0xE8)
-                // The pipe is being closed.
-
-                // Remove the subscription; the process will have to subscribe again
-                if let Some(2 | 232) = error.raw_os_error() {
+                // ERROR_FILE_NOT_FOUND (2), ERROR_BROKEN_PIPE (109),
+                // ERROR_NO_DATA (232), ERROR_PIPE_NOT_CONNECTED (233)
+                if let Some(2 | 109 | 232 | 233) = error.raw_os_error() {
                     stale_pipes.push(subscriber.clone());
+                } else {
+                    tracing::warn!(
+                        "failed writing notification to pipe subscriber {subscriber}: {error}"
+                    );
                 }
             }
         }
@@ -468,4 +535,150 @@ pub fn load_configuration() -> eyre::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod runtime_perf_tests {
+    use super::*;
+    use crate::container::Container;
+    use crate::monitor::Monitor;
+    use crate::ring::Ring;
+    use crate::state::State;
+    use crate::window::Window;
+    use crate::window_manager::WindowManager;
+    use crate::workspace::Workspace;
+    use std::sync::atomic::Ordering;
+
+    fn build_test_wm() -> (WindowManager, PathBuf) {
+        let (_tx, rx) = crossbeam_channel::unbounded();
+        let mut monitors = Ring::default();
+        let mut mon = Monitor::placeholder();
+        let mut ws = Workspace {
+            name: Some(String::from("main")),
+            ..Default::default()
+        };
+        let mut c = Container::default();
+        c.windows_mut().push_back(Window::from(1001));
+        ws.containers_mut().push_back(c);
+        mon.workspaces_mut().push_back(ws);
+        monitors.elements_mut().push_back(mon);
+
+        let sock_path = std::env::temp_dir().join(format!(
+            "komorebi_runtime_perf_test_{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let command_listener = uds_windows::UnixListener::bind(&sock_path).unwrap();
+
+        let wm = WindowManager {
+            monitors,
+            monitor_usr_idx_map: HashMap::new(),
+            incoming_events: rx,
+            command_listener,
+            is_paused: false,
+            virtual_desktop_id: None,
+            work_area_offset: None,
+            window_management_behaviour: Default::default(),
+            cross_monitor_move_behaviour: Default::default(),
+            cross_boundary_behaviour: Default::default(),
+            unmanaged_window_operation_behaviour: Default::default(),
+            monocle_focus_behaviour: Default::default(),
+            resize_delta: 50,
+            focus_follows_mouse: None,
+            mouse_follows_focus: false,
+            hotwatch: hotwatch::Hotwatch::new().unwrap(),
+            pending_move_op: Arc::new(None),
+            has_pending_raise_op: false,
+            already_moved_window_handles: Default::default(),
+            known_hwnds: HashMap::new(),
+            uncloack_to_ignore: 0,
+        };
+        (wm, sock_path)
+    }
+
+    #[test]
+    fn state_has_been_modified_matches_stripped_state_semantics() {
+        let (mut wm, sock_path) = build_test_wm();
+        let snapshot = State::from(&wm);
+
+        assert!(!snapshot.has_been_modified(&wm));
+
+        // Stripped fields in State::from(&wm) must not trigger false positives
+        wm.monitors.elements_mut()[0].workspaces_mut()[0].preselected_container_idx = Some(0);
+        assert!(!snapshot.has_been_modified(&wm));
+
+        // Tracked field mutations must be detected
+        wm.is_paused = true;
+        assert!(snapshot.has_been_modified(&wm));
+        wm.is_paused = false;
+        assert!(!snapshot.has_been_modified(&wm));
+
+        // Container changes inside a workspace must be detected
+        wm.monitors.elements_mut()[0].workspaces_mut()[0]
+            .containers_mut()
+            .push_back(Container::default());
+        assert!(snapshot.has_been_modified(&wm));
+
+        drop(wm);
+        let _ = std::fs::remove_file(sock_path);
+    }
+
+    #[test]
+    fn disabled_managers_do_not_enqueue_notifications() {
+        let prev_transparency =
+            transparency_manager::TRANSPARENCY_ENABLED.swap(false, Ordering::SeqCst);
+        let prev_stackbar = stackbar_manager::STACKBAR_MODE.swap(StackbarMode::Never);
+        let prev_border = border_manager::BORDER_ENABLED.swap(false, Ordering::SeqCst);
+
+        while transparency_manager::channel().1.try_recv().is_ok() {}
+        while stackbar_manager::channel().1.try_recv().is_ok() {}
+        while border_manager::channel().1.try_recv().is_ok() {}
+
+        transparency_manager::send_notification();
+        stackbar_manager::send_notification();
+        border_manager::send_notification(None);
+
+        let transparency_empty = transparency_manager::channel().1.try_recv().is_err();
+        let stackbar_empty = stackbar_manager::channel().1.try_recv().is_err();
+        let border_empty = border_manager::channel().1.try_recv().is_err();
+        let border_none = border_manager::window_border(1001).is_none();
+
+        transparency_manager::TRANSPARENCY_ENABLED.store(prev_transparency, Ordering::SeqCst);
+        stackbar_manager::STACKBAR_MODE.store(prev_stackbar);
+        border_manager::BORDER_ENABLED.store(prev_border, Ordering::SeqCst);
+
+        assert!(transparency_empty);
+        assert!(stackbar_empty);
+        assert!(border_empty);
+        assert!(border_none);
+    }
+
+    #[test]
+    fn lamport_replay_canonical_rule_lock_order_stress() {
+        let mut handles = Vec::new();
+        for t in 0..4 {
+            handles.push(std::thread::spawn(move || {
+                for i in 0..300 {
+                    let _re = REGEX_IDENTIFIERS.lock();
+                    let _on = OBJECT_NAME_CHANGE_ON_LAUNCH.lock();
+                    drop(_on);
+                    drop(_re);
+                    window::evict_meta_cache((t * 1000 + i) as isize);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("rule lock stress thread must finish");
+        }
+
+        #[cfg(feature = "deadlock_detection")]
+        {
+            let deadlocks = parking_lot::deadlock::check_deadlock();
+            assert!(
+                deadlocks.is_empty(),
+                "parking_lot deadlock detector caught {} cycle(s)",
+                deadlocks.len()
+            );
+        }
+    }
 }

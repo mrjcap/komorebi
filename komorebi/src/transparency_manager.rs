@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU8;
+use std::sync::atomic::Ordering;
 
 use crate::REGEX_IDENTIFIERS;
 use crate::TRANSPARENCY_BLACKLIST;
@@ -20,6 +21,26 @@ pub static TRANSPARENCY_ENABLED: AtomicBool = AtomicBool::new(false);
 pub static TRANSPARENCY_ALPHA: AtomicU8 = AtomicU8::new(200);
 
 static KNOWN_HWNDS: OnceLock<Mutex<Vec<isize>>> = OnceLock::new();
+static HAS_KNOWN_HWNDS: AtomicBool = AtomicBool::new(false);
+static TRANSPARENCY_WORKER_BUSY: AtomicBool = AtomicBool::new(false);
+
+struct TransparencyWorkerBusyGuard;
+
+impl TransparencyWorkerBusyGuard {
+    fn acquire() -> Self {
+        TRANSPARENCY_WORKER_BUSY.store(true, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for TransparencyWorkerBusyGuard {
+    fn drop(&mut self) {
+        if let Some(known) = KNOWN_HWNDS.get().and_then(Mutex::try_lock) {
+            HAS_KNOWN_HWNDS.store(!known.is_empty(), Ordering::Release);
+        }
+        TRANSPARENCY_WORKER_BUSY.store(false, Ordering::Release);
+    }
+}
 
 pub struct Notification;
 
@@ -43,6 +64,13 @@ fn event_rx() -> Receiver<Notification> {
 }
 
 pub fn send_notification() {
+    if !TRANSPARENCY_ENABLED.load(Ordering::Acquire)
+        && !HAS_KNOWN_HWNDS.load(Ordering::Acquire)
+        && !TRANSPARENCY_WORKER_BUSY.load(Ordering::Acquire)
+    {
+        return;
+    }
+
     if event_tx().try_send(Notification).is_err() {
         tracing::warn!("channel is full; dropping notification")
     }
@@ -57,6 +85,7 @@ pub fn listen_for_notifications(wm: Arc<Mutex<WindowManager>>) {
                 }
                 Err(error) => {
                     tracing::warn!("restarting failed thread: {}", error);
+                    std::thread::sleep(std::time::Duration::from_millis(250));
                 }
             }
         }
@@ -67,13 +96,16 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
     tracing::info!("listening");
 
     let receiver = event_rx();
-    event_tx().send(Notification)?;
+    let _ = event_tx().try_send(Notification);
 
     'receiver: for _ in receiver {
+        let _busy = TransparencyWorkerBusyGuard::acquire();
         let known_hwnds = KNOWN_HWNDS.get_or_init(|| Mutex::new(Vec::new()));
         if !TRANSPARENCY_ENABLED.load_consume() {
-            for hwnd in known_hwnds.lock().iter() {
-                if let Err(error) = Window::from(*hwnd).opaque() {
+            let drained: Vec<isize> = known_hwnds.lock().drain(..).collect();
+            HAS_KNOWN_HWNDS.store(false, Ordering::Release);
+            for hwnd in drained {
+                if let Err(error) = Window::from(hwnd).opaque() {
                     tracing::error!("failed to make window {hwnd} opaque: {error}")
                 }
             }
@@ -81,10 +113,23 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
             continue 'receiver;
         }
 
-        known_hwnds.lock().clear();
-
-        // Check the wm state every time we receive a notification
+        // Check the wm state every time we receive a notification, then re-verify
+        // TRANSPARENCY_ENABLED under wm.lock() before clearing KNOWN_HWNDS or applying.
         let state = wm.lock();
+        if !TRANSPARENCY_ENABLED.load_consume() {
+            drop(state);
+            let drained: Vec<isize> = known_hwnds.lock().drain(..).collect();
+            HAS_KNOWN_HWNDS.store(false, Ordering::Release);
+            for hwnd in drained {
+                if let Err(error) = Window::from(hwnd).opaque() {
+                    tracing::error!("failed to make window {hwnd} opaque: {error}")
+                }
+            }
+            continue 'receiver;
+        }
+
+        known_hwnds.lock().clear();
+        HAS_KNOWN_HWNDS.store(true, Ordering::Release);
 
         let focused_monitor_idx = state.focused_monitor_idx();
 
@@ -120,6 +165,8 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
                             tracing::error!(
                                 "failed to make monocle window {hwnd} transparent: {error}"
                             )
+                        } else {
+                            known_hwnds.lock().push(window.hwnd);
                         }
                     }
 

@@ -200,9 +200,8 @@ pub struct Wallpaper {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schemars", schemars(extend("default" = true)))]
     pub generate_theme: Option<bool>,
-    /// Specify Light or Dark variant for theme generation
+    /// Theme generation options (variant, accent, contrast)
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "schemars", schemars(extend("default" = komorebi_themes::ThemeVariant::Dark)))]
     pub theme_options: Option<ThemeOptions>,
 }
 
@@ -1345,7 +1344,7 @@ impl StaticConfig {
                     .unwrap_or(WindowContainerBehaviour::Create),
                 float_override: value.float_override.unwrap_or_default(),
                 floating_layer_override: false, // this value is always automatically calculated
-                floating_layer_behaviour: FloatingLayerBehaviour::default(),
+                floating_layer_behaviour: value.floating_layer_behaviour.unwrap_or_default(),
                 toggle_float_placement: value
                     .toggle_float_placement
                     .unwrap_or(Placement::CenterAndResize),

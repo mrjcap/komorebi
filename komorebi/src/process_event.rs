@@ -143,6 +143,16 @@ impl WindowManager {
             return Ok(());
         }
 
+        // Destroyed HWNDs fail IsWindow() inside should_manage(), so evict per-HWND
+        // metadata, live-resize covers, and already-moved tracking before should_manage().
+        if let WindowManagerEvent::Destroy(_, window) = event {
+            crate::live_resize::on_window_destroyed(window.hwnd);
+            crate::window::evict_meta_cache(window.hwnd);
+            self.already_moved_window_handles
+                .lock()
+                .remove(&window.hwnd);
+        }
+
         let mut rule_debug = RuleDebug::default();
 
         let should_manage = event.window().should_manage(Some(event), &mut rule_debug)?;
@@ -257,7 +267,7 @@ impl WindowManager {
 
         #[allow(clippy::useless_asref)]
         // We don't have From implemented for &mut WindowManager
-        let initial_state = State::from(self.as_ref());
+        let initial_state = crate::has_filtered_subscribers().then(|| State::from(self.as_ref()));
 
         // Make sure we have the most recently focused monitor from any event
         match event {
@@ -307,6 +317,7 @@ impl WindowManager {
             }
             WindowManagerEvent::Destroy(_, window) | WindowManagerEvent::Unmanage(window) => {
                 crate::live_resize::on_window_destroyed(window.hwnd);
+                crate::window::evict_meta_cache(window.hwnd);
 
                 if self.focused_workspace()?.contains_window(window.hwnd) {
                     self.focused_workspace_mut()?.remove_window(window.hwnd)?;
@@ -602,13 +613,22 @@ impl WindowManager {
                                         self.update_focused_workspace(false, false)?;
                                     }
                                     WindowContainerBehaviour::Append => {
-                                        workspace
-                                            .focused_container_mut()
-                                            .ok_or_eyre("there is no focused container")?
-                                            .add_window(window);
-                                        workspace.layer = WorkspaceLayer::Tiling;
-                                        self.update_focused_workspace(true, false)?;
-                                        stackbar_manager::send_notification();
+                                        let is_preselect = workspace
+                                            .focused_container()
+                                            .is_some_and(crate::container::Container::is_preselect);
+                                        if is_preselect {
+                                            workspace.new_container_for_window(window);
+                                            workspace.layer = WorkspaceLayer::Tiling;
+                                            self.update_focused_workspace(false, false)?;
+                                        } else {
+                                            workspace
+                                                .focused_container_mut()
+                                                .ok_or_eyre("there is no focused container")?
+                                                .add_window(window);
+                                            workspace.layer = WorkspaceLayer::Tiling;
+                                            self.update_focused_workspace(true, false)?;
+                                            stackbar_manager::send_notification();
+                                        }
                                     }
                                 }
                             }
@@ -666,19 +686,12 @@ impl WindowManager {
                 self.live_resize_begin(window.hwnd, started_from);
             }
             WindowManagerEvent::MoveResizeEnd(_, window) => {
-                // the workspace is as it was when the user took hold, which is what the
-                // end of a drag is worked out from, with steps or without
-                let _snapping = self.live_resize_end();
-
                 // We need this because if the event ends on a different monitor,
                 // that monitor will already have been focused and updated in the state
                 let pending = *self.pending_move_op;
-                // Always consume the pending move op whenever this event is handled
-                let pending_move_op = Arc::make_mut(&mut self.pending_move_op);
-                *pending_move_op = None;
 
                 // If the window handles don't match then something went wrong and the pending move
-                // is not related to this current move, if so abort this operation.
+                // is not related to this current move, if so abort without disrupting active live_resize.
                 if let Some((_, _, w_hwnd, _)) = pending
                     && w_hwnd != window.hwnd
                 {
@@ -688,6 +701,14 @@ impl WindowManager {
                         window.hwnd
                     );
                 }
+
+                // the workspace is as it was when the user took hold, which is what the
+                // end of a drag is worked out from, with steps or without
+                let _snapping = self.live_resize_end();
+
+                // Always consume the pending move op whenever this event is handled
+                let pending_move_op = Arc::make_mut(&mut self.pending_move_op);
+                *pending_move_op = None;
 
                 let target_monitor_idx = self
                     .monitor_idx_from_current_pos()
@@ -886,6 +907,13 @@ impl WindowManager {
                             self.update_focused_workspace(false, false)?;
                         }
                     }
+                } else if workspace
+                    .floating_windows()
+                    .iter()
+                    .any(|w| w.hwnd == window.hwnd)
+                    && new_position != old_position
+                {
+                    workspace.record_floating_window_rect(window.hwnd, new_position);
                 }
             }
             WindowManagerEvent::Maximize(_, window) => {
@@ -935,13 +963,21 @@ impl WindowManager {
         // Update list of known_hwnds and their monitor/workspace index pair
         self.update_known_hwnds();
 
-        notify_subscribers(
-            Notification {
-                event: NotificationEvent::WindowManager(event),
-                state: self.as_ref().into(),
-            },
-            initial_state.has_been_modified(self.as_ref()),
-        )?;
+        if crate::has_subscribers() {
+            let state_modified = initial_state
+                .as_ref()
+                .is_none_or(|initial| initial.has_been_modified(self.as_ref()));
+            let notification_event = NotificationEvent::WindowManager(event);
+            if crate::has_subscribers_for_event(&notification_event, state_modified) {
+                notify_subscribers(
+                    Notification {
+                        event: notification_event,
+                        state: self.as_ref().into(),
+                    },
+                    state_modified,
+                )?;
+            }
+        }
 
         border_manager::send_notification(Some(event.hwnd()));
         transparency_manager::send_notification();

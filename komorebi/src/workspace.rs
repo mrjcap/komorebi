@@ -110,6 +110,11 @@ pub struct Workspace {
     #[serde(skip)]
     #[cfg_attr(feature = "schemars", schemars(skip))]
     pub(crate) scrolling: Option<ScrollingSpace<String>>,
+    /// Last observed geometry of floating windows updated on `MoveResizeEnd`, enabling
+    /// `State::has_been_modified` to detect external OS drags/resizes without Win32 syscalls.
+    #[serde(skip)]
+    #[cfg_attr(feature = "schemars", schemars(skip))]
+    pub floating_window_rects: HashMap<isize, Rect>,
 }
 
 #[derive(Debug, Default, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -168,6 +173,7 @@ impl Default for Workspace {
             promotion_swap_container_idx: None,
             initial_window_placement_rules: None,
             scrolling: None,
+            floating_window_rects: HashMap::new(),
         }
     }
 }
@@ -651,25 +657,21 @@ impl Workspace {
             .or(self.work_area_offset)
             .or(self.globals.work_area_offset);
 
-        let mut adjusted_work_area = work_area_offset.map_or_else(
-            || work_area,
-            |offset| {
-                let mut with_offset = work_area;
-                with_offset.left += offset.left;
-                with_offset.top += offset.top;
-                with_offset.right -= offset.right;
-                with_offset.bottom -= offset.bottom;
+        let mut adjusted_work_area = work_area_offset.map_or(work_area, |offset| {
+            let mut with_offset = work_area;
+            with_offset.left += offset.left;
+            with_offset.top += offset.top;
+            with_offset.right -= offset.right;
+            with_offset.bottom -= offset.bottom;
 
-                with_offset
-            },
-        );
+            with_offset
+        });
         if (self.containers().len() <= window_based_work_area_offset_limit as usize
             || self.monocle_container.is_some() && window_based_work_area_offset_limit > 0)
             && self.apply_window_based_work_area_offset
         {
-            adjusted_work_area = window_based_work_area_offset.map_or_else(
-                || adjusted_work_area,
-                |offset| {
+            adjusted_work_area =
+                window_based_work_area_offset.map_or(adjusted_work_area, |offset| {
                     let mut with_offset = adjusted_work_area;
                     with_offset.left += offset.left;
                     with_offset.top += offset.top;
@@ -677,8 +679,7 @@ impl Workspace {
                     with_offset.bottom -= offset.bottom;
 
                     with_offset
-                },
-            );
+                });
         }
 
         adjusted_work_area.add_padding(workspace_padding);
@@ -782,8 +783,8 @@ impl Workspace {
                     };
 
                     let should_remove_titlebars = REMOVE_TITLEBARS.load(Ordering::SeqCst);
-                    let no_titlebar = NO_TITLEBAR.lock().clone();
-                    let regex_identifiers = REGEX_IDENTIFIERS.lock().clone();
+                    let has_no_titlebar_rules = !NO_TITLEBAR.lock().is_empty();
+                    let mut has_hidden_hwnds = !HIDDEN_HWNDS.lock().is_empty();
 
                     let containers = self.containers_mut();
 
@@ -802,26 +803,36 @@ impl Workspace {
                                 layout.bottom -= total_height;
                             }
 
-                            for window in container.windows() {
-                                if container
-                                    .focused_window()
-                                    .is_some_and(|w| w.hwnd == window.hwnd)
-                                {
-                                    let should_remove_titlebar_for_window = should_act(
-                                        &window.title().unwrap_or_default(),
-                                        &window.exe().unwrap_or_default(),
-                                        &window.class().unwrap_or_default(),
-                                        &window.path().unwrap_or_default(),
-                                        &no_titlebar,
-                                        &regex_identifiers,
-                                    )
-                                    .is_some();
+                            let focused_hwnd = container.focused_window().map(|w| w.hwnd);
 
-                                    if should_remove_titlebars && should_remove_titlebar_for_window
-                                    {
-                                        window.remove_title_bar()?;
-                                    } else if should_remove_titlebar_for_window {
-                                        window.add_title_bar()?;
+                            for window in container.windows() {
+                                if focused_hwnd == Some(window.hwnd) {
+                                    if has_no_titlebar_rules {
+                                        let title = window.title().unwrap_or_default();
+                                        let exe = window.exe().unwrap_or_default();
+                                        let class = window.class().unwrap_or_default();
+                                        let path = window.path().unwrap_or_default();
+                                        let should_remove_titlebar_for_window = {
+                                            let no_titlebar = NO_TITLEBAR.lock();
+                                            let regex_identifiers = REGEX_IDENTIFIERS.lock();
+                                            should_act(
+                                                &title,
+                                                &exe,
+                                                &class,
+                                                &path,
+                                                &no_titlebar,
+                                                &regex_identifiers,
+                                            )
+                                            .is_some()
+                                        };
+
+                                        if should_remove_titlebars
+                                            && should_remove_titlebar_for_window
+                                        {
+                                            window.remove_title_bar()?;
+                                        } else if should_remove_titlebar_for_window {
+                                            window.add_title_bar()?;
+                                        }
                                     }
 
                                     // If a window has been unmaximized via toggle-maximize, this block
@@ -833,12 +844,15 @@ impl Workspace {
                                 if hidden.get(i).copied().unwrap_or_default() {
                                     // it is seen on another monitor wherever it rests here
                                     window.hide();
+                                    has_hidden_hwnds = true;
                                 } else {
-                                    if crate::scrolling::should_restore_when_placed(
-                                        window.hwnd,
-                                        container.focused_window().map(|w| w.hwnd),
-                                        &HIDDEN_HWNDS.lock(),
-                                    ) {
+                                    if has_hidden_hwnds
+                                        && crate::scrolling::should_restore_when_placed(
+                                            window.hwnd,
+                                            focused_hwnd,
+                                            &HIDDEN_HWNDS.lock(),
+                                        )
+                                    {
                                         window.restore();
                                     }
 
@@ -1080,12 +1094,8 @@ impl Workspace {
     }
 
     pub fn promote_container(&mut self) -> eyre::Result<()> {
-        let focused_idx = self.focused_container_idx();
-        let container = self
-            .containers_mut()
-            .remove_respecting_locks(focused_idx)
-            .ok_or_eyre("there is no container")?;
-
+        // Resolve primary_idx BEFORE removing the focused container so an error
+        // (e.g. Custom layout with no primary column) never drops the container.
         let primary_idx = match &self.layout {
             Layout::Default(_) => 0,
             Layout::Custom(layout) => layout.first_container_idx(
@@ -1095,10 +1105,17 @@ impl Workspace {
             ),
         };
 
+        let focused_idx = self.focused_container_idx();
+        let container = self
+            .containers_mut()
+            .remove_respecting_locks(focused_idx)
+            .ok_or_eyre("there is no container")?;
+
         let insertion_idx = self
             .containers_mut()
             .insert_respecting_locks(primary_idx, container);
         self.focus_container(insertion_idx);
+        self.sync_preselected_container_idx();
 
         Ok(())
     }
@@ -1111,6 +1128,7 @@ impl Workspace {
     pub fn add_container_to_front(&mut self, container: Container) {
         self.containers_mut().push_front(container);
         self.focus_first_container();
+        self.sync_preselected_container_idx();
     }
 
     // this fn respects locked container indexes - we should use it for pretty much everything
@@ -1177,6 +1195,7 @@ impl Workspace {
 
         if self.floating_windows().iter().any(|w| w.hwnd == hwnd) {
             self.floating_windows_mut().retain(|w| w.hwnd != hwnd);
+            self.floating_window_rects.remove(&hwnd);
             self.clamp_floating_focus();
             if self.floating_windows().is_empty() {
                 self.layer = WorkspaceLayer::Tiling;
@@ -1237,10 +1256,20 @@ impl Workspace {
 
         if container.windows().is_empty() {
             let container_id = container.id.clone();
+            let prev_focused_idx = self.focused_container_idx();
             self.remove_container_by_idx(container_idx);
 
             if !self.focus_after_scrolling_removal(&container_id) {
-                self.focus_previous_container();
+                if container_idx <= prev_focused_idx {
+                    self.focus_previous_container();
+                } else {
+                    let remaining = self.containers().len();
+                    if remaining == 0 {
+                        self.focus_container(0);
+                    } else if prev_focused_idx >= remaining {
+                        self.focus_container(remaining - 1);
+                    }
+                }
             }
         } else {
             container.load_focused_window();
@@ -1450,7 +1479,7 @@ impl Workspace {
                     return fallback_idx;
                 };
 
-                let regex_identifiers = REGEX_IDENTIFIERS.lock().clone();
+                let regex_identifiers = REGEX_IDENTIFIERS.lock();
 
                 // BTreeMap iterates in key order
                 for (target, placement_rules) in rules_map {
@@ -1543,6 +1572,14 @@ impl Workspace {
             if monocle_container.windows().is_empty() {
                 self.monocle_container = None;
                 self.monocle_container_restore_idx = None;
+                // Restore sibling containers and floating windows that were hidden
+                // when monocle mode was entered so unmaximizing never leaves them stranded.
+                for c in self.containers() {
+                    c.restore();
+                }
+                for w in self.floating_windows() {
+                    w.restore();
+                }
             } else {
                 monocle_container.load_focused_window();
             }
@@ -1858,17 +1895,18 @@ impl Workspace {
         self.monocle_container = Option::from(container);
         self.monocle_container_restore_idx = Option::from(focused_idx);
         self.layer = WorkspaceLayer::Tiling;
-        self.promotion_swap_container_idx = self.promotion_swap_container_idx.and_then(|swap_idx| {
-            if swap_idx == focused_idx {
-                None
-            } else if swap_idx > focused_idx {
-                Some(swap_idx - 1)
-            } else if swap_idx < self.containers().len() {
-                Some(swap_idx)
-            } else {
-                None
-            }
-        });
+        self.promotion_swap_container_idx =
+            self.promotion_swap_container_idx.and_then(|swap_idx| {
+                if swap_idx == focused_idx {
+                    None
+                } else if swap_idx > focused_idx {
+                    Some(swap_idx - 1)
+                } else if swap_idx < self.containers().len() {
+                    Some(swap_idx)
+                } else {
+                    None
+                }
+            });
         self.focus_previous_container();
         self.sync_preselected_container_idx();
 
@@ -1897,6 +1935,11 @@ impl Workspace {
         // monocle and maximized toggles which take over the whole screen before being reinserted
         // at the same index to respect locked container indexes
         self.containers_mut().insert(restore_idx, container);
+        if restore_idx <= self.resize_dimensions.len() {
+            self.resize_dimensions.insert(restore_idx, None);
+        } else {
+            self.resize_dimensions.push(None);
+        }
         self.focus_container(restore_idx);
         self.focused_container_mut()
             .ok_or_eyre("there is no container")?
@@ -1939,6 +1982,14 @@ impl Workspace {
             if monocle_container.windows().is_empty() {
                 self.monocle_container = None;
                 self.monocle_container_restore_idx = None;
+                // Restore sibling containers and floating windows that were hidden
+                // when monocle mode was entered so unmaximizing never leaves them stranded.
+                for c in self.containers() {
+                    c.restore();
+                }
+                for w in self.floating_windows() {
+                    w.restore();
+                }
             } else {
                 monocle_container.load_focused_window();
             }
@@ -1955,6 +2006,7 @@ impl Workspace {
         if matches!(self.layer, WorkspaceLayer::Floating) {
             let floating_window_idx = self.focused_floating_window_idx();
             if let Some(window) = self.floating_windows_mut().remove(floating_window_idx) {
+                self.floating_window_rects.remove(&window.hwnd);
                 self.clamp_floating_focus();
                 self.maximized_window = Option::from(window);
                 self.maximized_window_restore_idx = Option::from(focused_idx);
@@ -1980,17 +2032,18 @@ impl Workspace {
             if self.resize_dimensions.get(focused_idx).is_some() {
                 self.resize_dimensions.remove(focused_idx);
             }
-            self.promotion_swap_container_idx = self.promotion_swap_container_idx.and_then(|swap_idx| {
-                if swap_idx == focused_idx {
-                    None
-                } else if swap_idx > focused_idx {
-                    Some(swap_idx - 1)
-                } else if swap_idx < self.containers().len() {
-                    Some(swap_idx)
-                } else {
-                    None
-                }
-            });
+            self.promotion_swap_container_idx =
+                self.promotion_swap_container_idx.and_then(|swap_idx| {
+                    if swap_idx == focused_idx {
+                        None
+                    } else if swap_idx > focused_idx {
+                        Some(swap_idx - 1)
+                    } else if swap_idx < self.containers().len() {
+                        Some(swap_idx)
+                    } else {
+                        None
+                    }
+                });
         } else {
             container.load_focused_window();
         }
@@ -2028,6 +2081,11 @@ impl Workspace {
         // monocle and maximized toggles which take over the whole screen before being reinserted
         // at the same index to respect locked container indexes
         self.containers_mut().insert(restore_idx, container);
+        if restore_idx <= self.resize_dimensions.len() {
+            self.resize_dimensions.insert(restore_idx, None);
+        } else {
+            self.resize_dimensions.push(None);
+        }
         self.focus_container(restore_idx);
 
         self.focused_container_mut()
@@ -2068,6 +2126,13 @@ impl Workspace {
         }
     }
 
+    pub fn record_floating_window_rect(&mut self, hwnd: isize, rect: Rect) -> bool {
+        if !self.floating_windows().iter().any(|w| w.hwnd == hwnd) {
+            return false;
+        }
+        self.floating_window_rects.insert(hwnd, rect) != Some(rect)
+    }
+
     pub fn remove_focused_floating_window(&mut self) -> Option<Window> {
         let hwnd = WindowsApi::foreground_window().ok()?;
 
@@ -2083,6 +2148,9 @@ impl Workspace {
             Some(idx) => {
                 if self.floating_windows().get(idx).is_some() {
                     let removed = self.floating_windows_mut().remove(idx);
+                    if let Some(window) = removed {
+                        self.floating_window_rects.remove(&window.hwnd);
+                    }
                     self.clamp_floating_focus();
                     removed
                 } else {

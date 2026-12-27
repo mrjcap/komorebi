@@ -144,7 +144,7 @@ make an anonymous Bitcoin donation to `bc1qv73wzspc77k46uty4vp85x8sdp24mphvm58f6
 A dedicated Individual Commercial Use License is available for those who want to
 use `komorebi` at work.
 
-The Individual Commerical Use License adds “Commercial Use” as a “Permitted Use”
+The Individual Commercial Use License adds “Commercial Use” as a “Permitted Use”
 for the licensed individual only, for the duration of a valid paid license
 subscription only. All provisions and restrictions enumerated in the [Komorebi
 License](https://github.com/LGUG2Z/komorebi-license) continue to apply.
@@ -275,7 +275,7 @@ If you use IntelliJ, you should enable the following settings to ensure that cod
 the IDE for completions and navigation:
 
 - Set `Expand declarative macros`
-  to `Use new engine` under "Settings > Langauges & Frameworks > Rust"
+  to `Use new engine` under "Settings > Languages & Frameworks > Rust"
 - Enable the following experimental features:
     - `org.rust.cargo.evaluate.build.scripts`
     - `org.rust.macros.proc`
@@ -289,7 +289,7 @@ Whenever running the `komorebic stop` command or sending a Ctrl-C signal to `kom
 ensures that all hidden windows are restored before termination.
 
 If however, you ever end up with windows that are hidden and cannot be restored, a list of window handles known
-to `komorebi` are stored and continuously updated in `%LOCALAPPDATA%/komorebi//komorebi.hwnd.json`.
+to `komorebi` are stored and continuously updated in `%LOCALAPPDATA%/komorebi/komorebi.hwnd.json`.
 
 ## Restoring Windows
 
@@ -298,7 +298,7 @@ whether the main `komorebi` process is running.
 
 ## Panics and Deadlocks
 
-If `komorebi` ever stops responding, it is most likely either due to either a panic or a deadlock. In the case of a
+If `komorebi` ever stops responding, it is most likely due to either a panic or a deadlock. In the case of a
 panic, this will be reported in the log. In the case of a deadlock, there will not be any errors in the log, but the
 process and the log will appear frozen.
 
@@ -331,10 +331,10 @@ Note that you do not have to include the full path of the named pipe, just the n
 If the named pipe exists, `komorebi` will start pushing JSON data of successfully handled events and messages:
 
 ```json lines
-{"event":{"type":"AddSubscriber","content":"yasb"},"state":{}}
+{"event":{"type":"AddSubscriberPipe","content":"yasb"},"state":{}}
 {"event":{"type":"FocusWindow","content":"Left"},"state":{}}
 {"event":{"type":"FocusChange","content":["SystemForeground",{"hwnd":131444,"title":"komorebi – README.md","exe":"idea64.exe","class":"SunAwtFrame","rect":{"left":13,"top":60,"right":1520,"bottom":1655}}]},"state":{}}
-{"event":{"type":"MonitorPoll","content":["ObjectCreate",{"hwnd":5572450,"title":"OLEChannelWnd","exe":"explorer.exe","class":"OleMainThreadWndClass","rect":{"left":0,"top":0,"right":0,"bottom":0}}]},"state":{}}
+{"event":{"type":"Show","content":["ObjectShow",{"hwnd":5572450,"title":"OLEChannelWnd","exe":"explorer.exe","class":"OleMainThreadWndClass","rect":{"left":0,"top":0,"right":0,"bottom":0}}]},"state":{}}
 {"event":{"type":"FocusWindow","content":"Right"},"state":{}}
 {"event":{"type":"FocusChange","content":["SystemForeground",{"hwnd":132968,"title":"Windows PowerShell","exe":"WindowsTerminal.exe","class":"CASCADIA_HOSTING_WINDOW_CLASS","rect":{"left":1539,"top":60,"right":1520,"bottom":821}}]},"state":{}}
 {"event":{"type":"FocusWindow","content":"Down"},"state":{}}
@@ -464,7 +464,7 @@ pub fn main() -> anyhow::Result<()> {
 }
 ```
 
-A read-world example can be found
+A real-world example can be found
 in [komokana](https://github.com/LGUG2Z/komokana/blob/feature/komorebi-uds/src/main.rs).
 
 ## Subscription Event Notification Schema
@@ -480,7 +480,7 @@ A TCP listener can optionally be exposed on a port of your choosing with the `--
 provided to `komorebi` or `komorebic start`, no TCP listener will be created.
 
 Once created, your client may send
-any [SocketMessage](https://github.com/LGUG2Z/komorebi/blob/master/komorebi/src/core/mod.rs#L37) to `komorebi` in the
+any [SocketMessage](https://github.com/LGUG2Z/komorebi/blob/master/komorebi/src/core/mod.rs#L66) to `komorebi` in the
 same way that `komorebic` would.
 
 This can be used if you would like to create your own alternative to `komorebic` which incorporates scripting and

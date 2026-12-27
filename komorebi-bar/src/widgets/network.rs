@@ -68,11 +68,14 @@ pub struct NetworkSelectConfig {
 
 #[derive(Copy, Clone, Debug, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-/// Which IP address to show for the default interface
+/// Which identifier or IP address to show for the default network interface
 pub enum InterfaceDisplayType {
+    /// Display the interface's friendly system name
     #[default]
     FriendlyName,
+    /// Display the interface's IPv4 address
     Ipv4,
+    /// Display the interface's IPv6 address
     Ipv6,
 }
 
@@ -80,6 +83,7 @@ pub enum InterfaceDisplayType {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 /// Default interface configuration
 pub struct DefaultInterfaceConfig {
+    /// How the default network interface should be formatted
     #[serde(default)]
     pub display_type: InterfaceDisplayType,
 }

@@ -738,18 +738,15 @@ pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 pub(crate) fn insert_test_cover(hwnd: isize, rect: Rect) {
-    COVERS
-        .lock()
-        .get_or_insert_with(HashMap::new)
-        .insert(
-            hwnd,
-            Cover {
-                ghost: None,
-                at: rect,
-                origin: rect,
-                target: rect,
-            },
-        );
+    COVERS.lock().get_or_insert_with(HashMap::new).insert(
+        hwnd,
+        Cover {
+            ghost: None,
+            at: rect,
+            origin: rect,
+            target: rect,
+        },
+    );
 }
 
 /// The edges a drag moved, as a window manager is asked to move them: which
@@ -1503,7 +1500,10 @@ mod tests {
         uncover(false);
 
         assert!(!still_dragging, "DRAGGED should be cleared");
-        assert!(!kept_still_some, "KEPT should be cleared on mid-drag destroy");
+        assert!(
+            !kept_still_some,
+            "KEPT should be cleared on mid-drag destroy"
+        );
         assert!(
             !w2_still_covered,
             "neighbour window W2 remained orphaned/cloaked in COVERS after dragged W1 was destroyed"

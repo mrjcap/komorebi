@@ -60,6 +60,7 @@ impl From<StorageConfig> for Storage {
     }
 }
 
+/// How storage volume names are formatted in the storage widget
 #[derive(Copy, Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub enum StorageDisplayName {

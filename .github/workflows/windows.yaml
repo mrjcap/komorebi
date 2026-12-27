@@ -14,7 +14,7 @@ on:
     tags:
       - v*
   schedule:
-    - cron: "30 0 * * 0" # Every day at 00:30 UTC
+    - cron: "30 0 * * 0" # Every Sunday at 00:30 UTC
   workflow_dispatch:
 
 jobs:
@@ -54,9 +54,9 @@ jobs:
           cache-on-failure: "true"
           cache-all-crates: "true"
           key: ${{ matrix.platform.target }}
-      - name: Check that no file is stored with CRLF
+      - name: Check that no file is stored with CRLF or mixed line endings
         run: |
-          $crlf = git ls-files --eol | Select-String -Pattern '^i/crlf'
+          $crlf = git ls-files --eol | Select-String -Pattern '^i/(crlf|mixed)'
           if ($crlf) { $crlf; exit 1 }
       - run: cargo +nightly fmt --check
       - run: cargo clippy

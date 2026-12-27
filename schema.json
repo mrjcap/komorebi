@@ -2499,7 +2499,7 @@
       }
     },
     "BorderImplementation": {
-      "description": "Border style",
+      "description": "Border implementation",
       "oneOf": [
         {
           "description": "Use the adjustable komorebi border implementation",
@@ -3648,7 +3648,7 @@
       "type": "string"
     },
     "PerAnimationPrefixConfig": {
-      "description": "Animation configuration\n\nThis can be either global:\n```json\n{\n    \"enabled\": true,\n    \"style\": \"EaseInSine\",\n    \"fps\": 60,\n    \"duration\": 250\n}\n```\n\nOr scoped by an animation kind prefix:\n```json\n{\n    \"movement\": {\n        \"enabled\": true,\n        \"style\": \"EaseInSine\",\n        \"fps\": 60,\n        \"duration\": 250\n    }\n}\n```",
+      "description": "Animation configuration value\n\nEach field inside `AnimationsConfig` (`enabled`, `style`, `duration`) can be either\na single global value:\n```json\n{\n    \"enabled\": true,\n    \"style\": \"EaseInSine\",\n    \"fps\": 60,\n    \"duration\": 250\n}\n```\n\nOr a map keyed by animation prefix (`movement`, `transparency`, `workspace`):\n```json\n{\n    \"enabled\": { \"movement\": true, \"transparency\": false, \"workspace\": true },\n    \"style\": { \"movement\": \"EaseInSine\", \"workspace\": \"EaseOutCubic\" },\n    \"fps\": 60,\n    \"duration\": { \"movement\": 250, \"workspace\": 200 }\n}\n```",
       "anyOf": [
         {
           "description": "Animation configuration prefixed for a specific animation kind",
@@ -3664,7 +3664,7 @@
       ]
     },
     "PerAnimationPrefixConfig2": {
-      "description": "Animation configuration\n\nThis can be either global:\n```json\n{\n    \"enabled\": true,\n    \"style\": \"EaseInSine\",\n    \"fps\": 60,\n    \"duration\": 250\n}\n```\n\nOr scoped by an animation kind prefix:\n```json\n{\n    \"movement\": {\n        \"enabled\": true,\n        \"style\": \"EaseInSine\",\n        \"fps\": 60,\n        \"duration\": 250\n    }\n}\n```",
+      "description": "Animation configuration value\n\nEach field inside `AnimationsConfig` (`enabled`, `style`, `duration`) can be either\na single global value:\n```json\n{\n    \"enabled\": true,\n    \"style\": \"EaseInSine\",\n    \"fps\": 60,\n    \"duration\": 250\n}\n```\n\nOr a map keyed by animation prefix (`movement`, `transparency`, `workspace`):\n```json\n{\n    \"enabled\": { \"movement\": true, \"transparency\": false, \"workspace\": true },\n    \"style\": { \"movement\": \"EaseInSine\", \"workspace\": \"EaseOutCubic\" },\n    \"fps\": 60,\n    \"duration\": { \"movement\": 250, \"workspace\": 200 }\n}\n```",
       "anyOf": [
         {
           "description": "Animation configuration prefixed for a specific animation kind",
@@ -3684,7 +3684,7 @@
       ]
     },
     "PerAnimationPrefixConfig3": {
-      "description": "Animation configuration\n\nThis can be either global:\n```json\n{\n    \"enabled\": true,\n    \"style\": \"EaseInSine\",\n    \"fps\": 60,\n    \"duration\": 250\n}\n```\n\nOr scoped by an animation kind prefix:\n```json\n{\n    \"movement\": {\n        \"enabled\": true,\n        \"style\": \"EaseInSine\",\n        \"fps\": 60,\n        \"duration\": 250\n    }\n}\n```",
+      "description": "Animation configuration value\n\nEach field inside `AnimationsConfig` (`enabled`, `style`, `duration`) can be either\na single global value:\n```json\n{\n    \"enabled\": true,\n    \"style\": \"EaseInSine\",\n    \"fps\": 60,\n    \"duration\": 250\n}\n```\n\nOr a map keyed by animation prefix (`movement`, `transparency`, `workspace`):\n```json\n{\n    \"enabled\": { \"movement\": true, \"transparency\": false, \"workspace\": true },\n    \"style\": { \"movement\": \"EaseInSine\", \"workspace\": \"EaseOutCubic\" },\n    \"fps\": 60,\n    \"duration\": { \"movement\": 250, \"workspace\": 200 }\n}\n```",
       "anyOf": [
         {
           "description": "Animation configuration prefixed for a specific animation kind",
@@ -3933,7 +3933,7 @@
       }
     },
     "StackbarLabel": {
-      "description": "Starbar label",
+      "description": "Stackbar label",
       "oneOf": [
         {
           "description": "Process name",
@@ -4199,7 +4199,7 @@
           "$ref": "#/$defs/PathBuf"
         },
         "theme_options": {
-          "description": "Specify Light or Dark variant for theme generation",
+          "description": "Theme generation options (variant, accent, contrast)",
           "anyOf": [
             {
               "$ref": "#/$defs/ThemeOptions"
@@ -4207,8 +4207,7 @@
             {
               "type": "null"
             }
-          ],
-          "default": "Dark"
+          ]
         }
       },
       "required": [

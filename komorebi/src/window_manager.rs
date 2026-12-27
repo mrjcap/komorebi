@@ -135,6 +135,61 @@ impl EnforceWorkspaceRuleOp {
     }
 }
 
+/// Exhaustively merges a restored `komorebi.state.json` workspace with the freshly loaded
+/// static-config workspace. Destructuring without `..` turns forgotten `#[serde(skip)]` or
+/// `State::from`-stripped fields into compile-time errors.
+fn merge_restored_workspace(current: Workspace, restored: Workspace) -> Workspace {
+    let Workspace {
+        // Config-owned / non-serialized fields preserved from StaticConfig::postload
+        container_padding,
+        workspace_padding,
+        layout_options,
+        workspace_config: current_workspace_config,
+        globals,
+        layout_defaults_cache,
+        // Runtime / state-restored fields taken from `restored`
+        name: _,
+        containers: _,
+        monocle_container: _,
+        monocle_container_restore_idx: _,
+        maximized_window: _,
+        maximized_window_restore_idx: _,
+        floating_windows: _,
+        layout: _,
+        layout_rules: _,
+        layout_options_rules: _,
+        work_area_offset_rules: _,
+        layout_flip: _,
+        latest_layout: _,
+        resize_dimensions: _,
+        tile: _,
+        work_area_offset: _,
+        apply_window_based_work_area_offset: _,
+        window_container_behaviour: _,
+        window_container_behaviour_rules: _,
+        float_override: _,
+        layer: _,
+        floating_layer_behaviour: _,
+        wallpaper: _,
+        preselected_container_idx: _,
+        promotion_swap_container_idx: _,
+        initial_window_placement_rules: _,
+        scrolling: _,
+        floating_window_rects: _,
+    } = current;
+
+    let mut merged = restored;
+    merged.container_padding = container_padding;
+    merged.workspace_padding = workspace_padding;
+    merged.layout_options = layout_options;
+    if merged.workspace_config.is_none() {
+        merged.workspace_config = current_workspace_config;
+    }
+    merged.globals = globals;
+    merged.layout_defaults_cache = layout_defaults_cache;
+    merged
+}
+
 impl WindowManager {
     #[tracing::instrument]
     pub fn new(
@@ -260,16 +315,8 @@ impl WindowManager {
                     {
                         if let Some(state_workspace) = state_monitor.workspaces().get(workspace_idx)
                         {
-                            // to make sure padding and layout_options changes get applied for users after a quick restart
-                            let container_padding = workspace.container_padding;
-                            let workspace_padding = workspace.workspace_padding;
-                            let layout_options = workspace.layout_options;
-
-                            *workspace = state_workspace.clone();
-
-                            workspace.container_padding = container_padding;
-                            workspace.workspace_padding = workspace_padding;
-                            workspace.layout_options = layout_options;
+                            let current = std::mem::take(workspace);
+                            *workspace = merge_restored_workspace(current, state_workspace.clone());
 
                             if state_monitor.focused_workspace_idx() == workspace_idx {
                                 focused_workspace = workspace_idx;
@@ -586,17 +633,18 @@ impl WindowManager {
         // at the end of this function
         {
             let workspace_matching_rules = WORKSPACE_MATCHING_RULES.lock();
+            if workspace_matching_rules.is_empty() {
+                return Ok(());
+            }
             let regex_identifiers = REGEX_IDENTIFIERS.lock();
+            let mut already_moved_window_handles = self.already_moved_window_handles.lock();
             // Go through all the monitors and workspaces
             for (i, monitor) in self.monitors().iter().enumerate() {
                 for (j, workspace) in monitor.workspaces().iter().enumerate() {
                     // And all the visible windows (at the top of a container)
                     for window in workspace.visible_windows().into_iter().flatten() {
-                        let mut already_moved_window_handles =
-                            self.already_moved_window_handles.lock();
-
-                        if let (Ok(exe_name), Ok(title), Ok(class), Ok(path)) =
-                            (window.exe(), window.title(), window.class(), window.path())
+                        if let (Ok((exe_name, path)), Ok(title), Ok(class)) =
+                            (window.exe_and_path(), window.title(), window.class())
                         {
                             for rule in &*workspace_matching_rules {
                                 let matched = match &rule.matching_rule {
@@ -608,21 +656,16 @@ impl WindowManager {
                                         r,
                                         &regex_identifiers,
                                     ),
-                                    MatchingRule::Composite(r) => {
-                                        let mut composite_results = vec![];
-                                        for identifier in r {
-                                            composite_results.push(should_act_individual(
-                                                &title,
-                                                &exe_name,
-                                                &class,
-                                                &path,
-                                                identifier,
-                                                &regex_identifiers,
-                                            ));
-                                        }
-
-                                        composite_results.iter().all(|&x| x)
-                                    }
+                                    MatchingRule::Composite(r) => r.iter().all(|identifier| {
+                                        should_act_individual(
+                                            &title,
+                                            &exe_name,
+                                            &class,
+                                            &path,
+                                            identifier,
+                                            &regex_identifiers,
+                                        )
+                                    }),
                                 };
 
                                 if matched {
@@ -633,7 +676,7 @@ impl WindowManager {
                                             already_moved_window_handles.insert(window.hwnd);
 
                                             self.add_window_handle_to_move_based_on_workspace_rule(
-                                                &window.title()?,
+                                                &title,
                                                 window.hwnd,
                                                 i,
                                                 j,
@@ -645,7 +688,7 @@ impl WindowManager {
                                         }
                                     } else {
                                         self.add_window_handle_to_move_based_on_workspace_rule(
-                                            &window.title()?,
+                                            &title,
                                             window.hwnd,
                                             i,
                                             j,
@@ -663,10 +706,16 @@ impl WindowManager {
             }
         }
 
-        // Only retain operations where the target is not the current workspace
-        to_move.retain(|op| !op.is_target(focused_monitor_idx, focused_workspace_idx));
-        // Only retain operations where the rule has not already been enforced
-        to_move.retain(|op| !op.is_enforced());
+        // Validate and deduplicate per-HWND operations before mutating any workspace,
+        // so duplicate matching rules or out-of-bounds target monitors never drop windows.
+        let monitor_count = self.monitors().len();
+        let mut seen_hwnds = HashSet::new();
+        to_move.retain(|op| {
+            !op.is_target(focused_monitor_idx, focused_workspace_idx)
+                && !op.is_enforced()
+                && op.target_monitor_idx < monitor_count
+                && seen_hwnds.insert(op.hwnd)
+        });
 
         let mut should_update_focused_workspace = false;
 
@@ -2890,6 +2939,8 @@ impl WindowManager {
         *container.windows_mut() = workspace_hwnds;
         *workspace.containers_mut() = VecDeque::from([container]);
         workspace.resize_dimensions = vec![None];
+        workspace.preselected_container_idx = None;
+        workspace.promotion_swap_container_idx = None;
         workspace.focus_container(0);
 
         if let Some(hwnd) = focused_hwnd
@@ -3106,7 +3157,10 @@ impl WindowManager {
             Layout::Custom(custom) => custom.first_container_idx(custom.primary_idx().unwrap_or(0)),
         };
 
-        workspace.focus_container(target_idx);
+        let len = workspace.containers().len();
+        if len > 0 {
+            workspace.focus_container(target_idx.min(len - 1));
+        }
         self.update_focused_workspace(self.mouse_follows_focus, true)
     }
 
@@ -6393,7 +6447,12 @@ mod tests {
 
         // Must not underflow (0usize - 1) and must advance focus to index 1
         let _ = wm.focus_floating_window_in_cycle_direction(CycleDirection::Next);
-        assert_eq!(wm.focused_workspace().unwrap().focused_floating_window_idx(), 1);
+        assert_eq!(
+            wm.focused_workspace()
+                .unwrap()
+                .focused_floating_window_idx(),
+            1
+        );
     }
 
     #[test]
@@ -6421,7 +6480,9 @@ mod tests {
         assert_eq!(wm.focused_workspace().unwrap().focused_container_idx(), 0);
 
         // Remove container 1 -> promotion_swap_container_idx must not remain OOB
-        wm.focused_workspace_mut().unwrap().remove_container_by_idx(1);
+        wm.focused_workspace_mut()
+            .unwrap()
+            .remove_container_by_idx(1);
         assert_eq!(
             wm.focused_workspace().unwrap().promotion_swap_container_idx,
             None
@@ -6438,7 +6499,9 @@ mod tests {
         wm.focused_workspace_mut()
             .unwrap()
             .add_container_to_back(make_container_with_hwnd(30));
-        wm.focused_workspace_mut().unwrap().promotion_swap_container_idx = Some(99);
+        wm.focused_workspace_mut()
+            .unwrap()
+            .promotion_swap_container_idx = Some(99);
         wm.focused_workspace_mut().unwrap().focus_container(0);
         wm.promote_container_swap().unwrap();
         assert_eq!(

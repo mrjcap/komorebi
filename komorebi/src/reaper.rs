@@ -91,11 +91,7 @@ fn is_orphan_window(window: Window, hiding_behaviour: HidingBehaviour) -> bool {
         )
 }
 
-fn locate_window(
-    wm: &WindowManager,
-    hwnd: isize,
-    hint: (usize, usize),
-) -> Option<(usize, usize)> {
+fn locate_window(wm: &WindowManager, hwnd: isize, hint: (usize, usize)) -> Option<(usize, usize)> {
     let (hint_m, hint_w) = hint;
     if wm
         .monitors()
@@ -137,6 +133,7 @@ where
                 "skipping stale reaper notification for window ({}); no longer in any workspace",
                 hwnd,
             );
+            crate::window::evict_meta_cache(*hwnd);
             if wm.known_hwnds.remove(hwnd).is_some() {
                 known_hwnds_changed = true;
             }
@@ -171,7 +168,15 @@ where
                             // If this is not a focused workspace there is no need to update the
                             // workspace or the borders. That will already be done when the user
                             // changes to this workspace.
-                            workspace.update()?;
+                            if let Err(error) = workspace.update() {
+                                tracing::warn!(
+                                    "error updating workspace after reaping orphan window ({}) on monitor: {}, workspace: {}. Error: {}",
+                                    hwnd,
+                                    m_idx,
+                                    w_idx,
+                                    error,
+                                );
+                            }
                             update_borders = true;
                         }
                         tracing::info!(
@@ -196,11 +201,18 @@ where
         }
 
         if removed {
+            crate::window::evict_meta_cache(*hwnd);
             if wm.known_hwnds.remove(hwnd).is_some() {
                 known_hwnds_changed = true;
             }
             cache_lock.lock().remove(hwnd);
-            on_destroy(wm, window)?;
+            if let Err(error) = on_destroy(wm, window) {
+                tracing::warn!(
+                    "error notifying destroy for reaped orphan window ({}): {}",
+                    hwnd,
+                    error,
+                );
+            }
         }
     }
 
@@ -355,7 +367,8 @@ mod tests {
 
     fn setup_wm_with_two_workspaces() -> color_eyre::Result<(WindowManager, TestContext)> {
         let (_sender, receiver) = crossbeam_channel::bounded(1);
-        let socket_path = std::env::temp_dir().join(format!("komorebi-reaper-test-{}.sock", Uuid::new_v4()));
+        let socket_path =
+            std::env::temp_dir().join(format!("komorebi-reaper-test-{}.sock", Uuid::new_v4()));
         let mut wm = WindowManager::new(receiver, Some(socket_path.clone()))?;
 
         let mut m = monitor::new(
@@ -508,7 +521,10 @@ mod tests {
             .and_then(|m| m.workspaces().front())
             .is_some_and(|ws| ws.contains_window(hwnd));
 
-        assert!(ws0_contains, "live window must not be evicted from workspace");
+        assert!(
+            ws0_contains,
+            "live window must not be evicted from workspace"
+        );
         assert_eq!(
             wm.known_hwnds.get(&hwnd),
             Some(&(0, 0)),
@@ -572,6 +588,39 @@ mod tests {
             "HWNDS_CACHE lock must be released before blocking on bounded channel send"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn lamport_replay_reaper_batch_isolates_per_hwnd_destroy_errors() -> color_eyre::Result<()> {
+        let (mut wm, _ctx) = setup_wm_with_two_workspaces()?;
+        let w1: isize = 8001;
+        let w2: isize = 8002;
+        add_window_to_workspace(&mut wm, 0, 0, w1)?;
+        add_window_to_workspace(&mut wm, 0, 0, w2)?;
+        wm.update_known_hwnds();
+
+        let cache: Mutex<HashMap<isize, (usize, usize)>> = Mutex::new(HashMap::new());
+        let batch = HashMap::from([(w1, (0, 0)), (w2, (0, 0))]);
+        let mut seen = Vec::new();
+        let outcome = process_notification_batch(
+            &mut wm,
+            &cache,
+            &batch,
+            |_| true,
+            |_wm, win| {
+                seen.push(win.hwnd);
+                if win.hwnd == w1 {
+                    color_eyre::eyre::bail!("simulated subscriber failure on w1");
+                }
+                Ok(())
+            },
+        )?;
+
+        assert!(outcome.known_hwnds_changed);
+        assert_eq!(seen.len(), 2, "error on w1 must not abort reaping w2");
+        assert!(!wm.known_hwnds.contains_key(&w1));
+        assert!(!wm.known_hwnds.contains_key(&w2));
         Ok(())
     }
 }

@@ -31,9 +31,10 @@ use serde::Serialize;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(untagged)]
-/// Animation configuration
+/// Animation configuration value
 ///
-/// This can be either global:
+/// Each field inside `AnimationsConfig` (`enabled`, `style`, `duration`) can be either
+/// a single global value:
 /// ```json
 /// {
 ///     "enabled": true,
@@ -43,15 +44,13 @@ use serde::Serialize;
 /// }
 /// ```
 ///
-/// Or scoped by an animation kind prefix:
+/// Or a map keyed by animation prefix (`movement`, `transparency`, `workspace`):
 /// ```json
 /// {
-///     "movement": {
-///         "enabled": true,
-///         "style": "EaseInSine",
-///         "fps": 60,
-///         "duration": 250
-///     }
+///     "enabled": { "movement": true, "transparency": false, "workspace": true },
+///     "style": { "movement": "EaseInSine", "workspace": "EaseOutCubic" },
+///     "fps": 60,
+///     "duration": { "movement": 250, "workspace": 200 }
 /// }
 /// ```
 pub enum PerAnimationPrefixConfig<T> {

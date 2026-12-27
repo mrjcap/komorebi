@@ -18,6 +18,9 @@ ignore = [
   { id = "RUSTSEC-2025-0056", reason = "only used for colour palette generation" },
   { id = "RUSTSEC-2026-0192", reason = "will address this when upgrading egui" },
   { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml is only pulled in via serde_yaml, and there is no safe upgrade available" },
+  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; no drop-in upgrade without migrating chrono-tz and downstream crates" },
+  { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained; no drop-in upgrade available" },
+  { id = "RUSTSEC-2026-0620", reason = "komorebi compiles on stable rustc where the curve25519-dalek AVX-512 backend is not enabled, and ed25519-dalek pins 4.x" },
 ]
 
 [licenses]

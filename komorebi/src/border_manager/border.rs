@@ -9,11 +9,14 @@ use crate::border_manager::window_kind_colour;
 use crate::core::BorderStyle;
 use crate::core::Rect;
 use crate::windows_api;
+use crossbeam_utils::atomic::AtomicCell;
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicIsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use windows::Win32::Foundation::FALSE;
@@ -44,10 +47,12 @@ use windows::Win32::Graphics::Dwm::DWM_BLURBEHIND;
 use windows::Win32::Graphics::Dwm::DwmEnableBlurBehindWindow;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
 use windows::Win32::Graphics::Gdi::CreateRectRgn;
+use windows::Win32::Graphics::Gdi::DeleteObject;
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW;
 use windows::Win32::UI::WindowsAndMessaging::DefWindowProcW;
+use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 use windows::Win32::UI::WindowsAndMessaging::DispatchMessageW;
 use windows::Win32::UI::WindowsAndMessaging::EVENT_OBJECT_DESTROY;
 use windows::Win32::UI::WindowsAndMessaging::EVENT_OBJECT_LOCATIONCHANGE;
@@ -66,9 +71,12 @@ use windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW;
 use windows::Win32::UI::WindowsAndMessaging::TranslateMessage;
 use windows::Win32::UI::WindowsAndMessaging::WM_CREATE;
 use windows::Win32::UI::WindowsAndMessaging::WM_DESTROY;
+use windows::Win32::UI::WindowsAndMessaging::WM_NCDESTROY;
 use windows::Win32::UI::WindowsAndMessaging::WM_PAINT;
 use windows::Win32::UI::WindowsAndMessaging::WM_SETCURSOR;
+use windows::Win32::UI::WindowsAndMessaging::WM_SHOWWINDOW;
 use windows::Win32::UI::WindowsAndMessaging::WM_USER;
+use windows::Win32::UI::WindowsAndMessaging::WM_WINDOWPOSCHANGED;
 use windows::Win32::UI::WindowsAndMessaging::WNDCLASSW;
 use windows_core::BOOL;
 use windows_core::PCWSTR;
@@ -121,93 +129,80 @@ static BRUSH_PROPERTIES: LazyLock<D2D1_BRUSH_PROPERTIES> =
 /// Updates `window_rect`, calls `set_position`, and re-renders if size/position
 /// changed. Used by both `EVENT_OBJECT_LOCATIONCHANGE` (real window movements)
 /// and `WM_ANIMATE_RECT` (animation-driven movements while the source is cloaked).
-///
-/// SAFETY: caller must ensure `border_pointer` is non-null, points to a live
-/// `Border`, and that we are running on the border's WndProc thread.
-unsafe fn apply_tracked_rect(border_pointer: *mut Border, rect: Rect) {
+fn apply_tracked_rect(border: &Border, rect: Rect) {
+    let reference_hwnd = border.tracking_hwnd();
+    // what was last drawn, and not `window_rect`, which the border manager sets from its
+    // own thread to where it found the window, whether the border has been drawn there or not
+    let drawn = border.render_state.lock().rendered_rect;
+    border.set_window_rect(rect);
+
+    if let Err(error) = border.set_position(&rect, reference_hwnd) {
+        tracing::error!("failed to update border position {error}");
+    }
+
+    if !needs_redraw(&drawn, &rect) || border.is_destroying.load(Ordering::Acquire) {
+        return;
+    }
+
+    let mut rs = border.render_state.lock();
+    if border.is_destroying.load(Ordering::Acquire) {
+        return;
+    }
+
+    let border_width = rs.width;
+    let border_offset = rs.offset;
+    let window_kind = border.window_kind();
+
+    rs.rounded_rect.rect = D2D_RECT_F {
+        left: (border_width / 2 - border_offset) as f32,
+        top: (border_width / 2 - border_offset) as f32,
+        right: (rect.right - border_width / 2 + border_offset) as f32,
+        bottom: (rect.bottom - border_width / 2 + border_offset) as f32,
+    };
+
+    let rounded_rect = rs.rounded_rect;
+    let style = match rs.style {
+        BorderStyle::System => {
+            if *WINDOWS_11 {
+                BorderStyle::Rounded
+            } else {
+                BorderStyle::Square
+            }
+        }
+        BorderStyle::Rounded => BorderStyle::Rounded,
+        BorderStyle::Square => BorderStyle::Square,
+    };
+
+    let Some(render_target) = rs.render_target.as_ref() else {
+        return;
+    };
+    let Some(brush) = rs.brushes.get(&window_kind) else {
+        return;
+    };
+
     unsafe {
-        let reference_hwnd = (*border_pointer).tracking_hwnd;
-        // what was last drawn, and not `window_rect`, which the border manager sets from its
-        // own thread to where it found the window, whether the border has been drawn there or not
-        let drawn = (*border_pointer).rendered_rect;
-        (*border_pointer).window_rect = rect;
-
-        if let Err(error) = (*border_pointer).set_position(&rect, reference_hwnd) {
-            tracing::error!("failed to update border position {error}");
-        }
-
-        if !needs_redraw(&drawn, &rect) || (*border_pointer).render_target.is_none() {
-            return;
-        }
-
-        // double-check destruction flag before rendering
-        if (*border_pointer).is_destroying.load(Ordering::Acquire) {
-            return;
-        }
-
-        let render_target = match (*border_pointer).render_target.as_ref() {
-            Some(rt) => rt,
-            None => return,
-        };
-
-        let border_width = (*border_pointer).width;
-        let border_offset = (*border_pointer).offset;
-
-        (*border_pointer).rounded_rect.rect = D2D_RECT_F {
-            left: (border_width / 2 - border_offset) as f32,
-            top: (border_width / 2 - border_offset) as f32,
-            right: (rect.right - border_width / 2 + border_offset) as f32,
-            bottom: (rect.bottom - border_width / 2 + border_offset) as f32,
-        };
-
         let _ = render_target.Resize(&D2D_SIZE_U {
             width: rect.right as u32,
             height: rect.bottom as u32,
         });
 
-        let window_kind = (*border_pointer).window_kind;
-        let Some(brush) = (*border_pointer).brushes.get(&window_kind) else {
-            return;
-        };
-
         render_target.BeginDraw();
         render_target.Clear(None);
 
-        let style = match (*border_pointer).style {
-            BorderStyle::System => {
-                if *WINDOWS_11 {
-                    BorderStyle::Rounded
-                } else {
-                    BorderStyle::Square
-                }
-            }
-            BorderStyle::Rounded => BorderStyle::Rounded,
-            BorderStyle::Square => BorderStyle::Square,
-        };
-
         match style {
             BorderStyle::Rounded => {
-                render_target.DrawRoundedRectangle(
-                    &(*border_pointer).rounded_rect,
-                    brush,
-                    border_width as f32,
-                    None,
-                );
+                render_target.DrawRoundedRectangle(&rounded_rect, brush, border_width as f32, None);
             }
             BorderStyle::Square => {
-                render_target.DrawRectangle(
-                    &(*border_pointer).rounded_rect.rect,
-                    brush,
-                    border_width as f32,
-                    None,
-                );
+                render_target.DrawRectangle(&rounded_rect.rect, brush, border_width as f32, None);
             }
             _ => {}
         }
 
         let _ = render_target.EndDraw(None, None);
-        (*border_pointer).rendered_rect = rect;
     }
+
+    rs.rendered_rect = rect;
 }
 
 /// Whether a border that was last drawn around `drawn` is to be drawn again for a window that
@@ -229,59 +224,144 @@ pub extern "system" fn border_hwnds(hwnd: HWND, lparam: LPARAM) -> BOOL {
     true.into()
 }
 
-#[derive(Debug, Clone)]
-pub struct Border {
-    pub hwnd: isize,
-    pub id: String,
-    pub monitor_idx: Option<usize>,
-    pub render_target: Option<RenderTarget>,
-    pub tracking_hwnd: isize,
-    pub window_rect: Rect,
+#[derive(Debug)]
+struct BorderRenderState {
+    render_target: Option<RenderTarget>,
     /// The rect that the border was last drawn around: nothing is drawn again for a window that
     /// is where it was drawn, whatever `window_rect` says
-    pub rendered_rect: Rect,
-    pub window_kind: WindowKind,
-    pub style: BorderStyle,
-    pub width: i32,
-    pub offset: i32,
-    pub brush_properties: D2D1_BRUSH_PROPERTIES,
-    pub rounded_rect: D2D1_ROUNDED_RECT,
-    pub brushes: HashMap<WindowKind, ID2D1SolidColorBrush>,
-    pub is_destroying: Arc<AtomicBool>,
+    rendered_rect: Rect,
+    style: BorderStyle,
+    width: i32,
+    offset: i32,
+    brush_properties: D2D1_BRUSH_PROPERTIES,
+    rounded_rect: D2D1_ROUNDED_RECT,
+    brushes: HashMap<WindowKind, ID2D1SolidColorBrush>,
+}
+
+// D2D1 factory is created with `D2D1_FACTORY_TYPE_MULTI_THREADED` and all D2D
+// accesses are serialized by `Border::render_state` mutex.
+unsafe impl Send for BorderRenderState {}
+
+#[derive(Debug)]
+pub struct Border {
+    hwnd: AtomicIsize,
+    pub id: String,
+    monitor_idx: Mutex<Option<usize>>,
+    tracking_hwnd: AtomicIsize,
+    window_rect: Mutex<Rect>,
+    window_kind: AtomicCell<WindowKind>,
+    pub is_destroying: AtomicBool,
+    /// Set when `WM_INVALIDATE` arrives before an async `SWP_SHOWWINDOW` makes this border
+    /// visible, so `WM_WINDOWPOSCHANGED` / `WM_SHOWWINDOW` replays `InvalidateRect` once visible.
+    pending_invalidate: AtomicBool,
+    render_state: Mutex<BorderRenderState>,
+}
+
+/// Owned handle to a heap-allocated `Border` shared safely with its Win32 message-loop thread.
+///
+/// The border window thread retains its own `Arc<Border>` for the entire duration of its
+/// `GetMessageW` loop and clears `GWLP_USERDATA` in `WM_DESTROY` / `WM_NCDESTROY` before exiting,
+/// guaranteeing that `Border` is never stack-allocated behind a forged `Box` and is freed on the
+/// heap strictly after both the manager handle and window thread have finished using it.
+#[derive(Debug)]
+pub struct BorderHandle(Arc<Border>);
+
+impl BorderHandle {
+    pub(crate) fn from_arc(border: Arc<Border>) -> Self {
+        Self(border)
+    }
+}
+
+impl Deref for BorderHandle {
+    type Target = Border;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for BorderHandle {
+    fn drop(&mut self) {
+        if !self.0.is_destroying.swap(true, Ordering::AcqRel) {
+            let hwnd = self.0.raw_hwnd();
+            if hwnd != 0 {
+                let _ = WindowsApi::close_window(hwnd);
+            }
+        }
+    }
 }
 
 impl From<isize> for Border {
     fn from(value: isize) -> Self {
         Self {
-            hwnd: value,
+            hwnd: AtomicIsize::new(value),
             id: String::new(),
-            monitor_idx: None,
-            render_target: None,
-            tracking_hwnd: 0,
-            window_rect: Rect::default(),
-            rendered_rect: Rect::default(),
-            window_kind: WindowKind::Unfocused,
-            style: STYLE.load(),
-            width: BORDER_WIDTH.load(Ordering::Relaxed),
-            offset: BORDER_OFFSET.load(Ordering::Relaxed),
-            brush_properties: D2D1_BRUSH_PROPERTIES::default(),
-            rounded_rect: D2D1_ROUNDED_RECT::default(),
-            brushes: HashMap::new(),
-            is_destroying: Arc::new(AtomicBool::new(false)),
+            monitor_idx: Mutex::new(None),
+            tracking_hwnd: AtomicIsize::new(0),
+            window_rect: Mutex::new(Rect::default()),
+            window_kind: AtomicCell::new(WindowKind::Unfocused),
+            is_destroying: AtomicBool::new(false),
+            pending_invalidate: AtomicBool::new(false),
+            render_state: Mutex::new(BorderRenderState {
+                render_target: None,
+                rendered_rect: Rect::default(),
+                style: STYLE.load(),
+                width: BORDER_WIDTH.load(Ordering::Relaxed),
+                offset: BORDER_OFFSET.load(Ordering::Relaxed),
+                brush_properties: D2D1_BRUSH_PROPERTIES::default(),
+                rounded_rect: D2D1_ROUNDED_RECT::default(),
+                brushes: HashMap::new(),
+            }),
         }
     }
 }
 
 impl Border {
-    pub const fn hwnd(&self) -> HWND {
-        HWND(windows_api::as_ptr!(self.hwnd))
+    pub fn raw_hwnd(&self) -> isize {
+        self.hwnd.load(Ordering::Acquire)
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        HWND(windows_api::as_ptr!(self.raw_hwnd()))
+    }
+
+    pub fn tracking_hwnd(&self) -> isize {
+        self.tracking_hwnd.load(Ordering::Acquire)
+    }
+
+    pub fn set_tracking_hwnd(&self, hwnd: isize) {
+        self.tracking_hwnd.store(hwnd, Ordering::Release);
+    }
+
+    pub fn monitor_idx(&self) -> Option<usize> {
+        *self.monitor_idx.lock()
+    }
+
+    pub fn set_monitor_idx(&self, idx: Option<usize>) {
+        *self.monitor_idx.lock() = idx;
+    }
+
+    pub fn window_kind(&self) -> WindowKind {
+        self.window_kind.load()
+    }
+
+    pub fn set_window_kind(&self, kind: WindowKind) {
+        self.window_kind.store(kind);
+    }
+
+    pub fn window_rect(&self) -> Rect {
+        *self.window_rect.lock()
+    }
+
+    pub fn set_window_rect(&self, rect: Rect) {
+        *self.window_rect.lock() = rect;
     }
 
     pub fn create(
         id: &str,
         tracking_hwnd: isize,
         monitor_idx: usize,
-    ) -> color_eyre::Result<Box<Self>> {
+    ) -> color_eyre::Result<BorderHandle> {
         let name: Vec<u16> = format!("komoborder-{id}\0").encode_utf16().collect();
         let class_name = PCWSTR(name.as_ptr());
 
@@ -297,38 +377,88 @@ impl Border {
 
         let _ = WindowsApi::register_class_w(&window_class);
 
-        let (border_sender, border_receiver) = mpsc::channel();
+        let (border_sender, border_receiver) = mpsc::channel::<color_eyre::Result<BorderHandle>>();
 
         let instance = h_module.0 as isize;
         let container_id = id.to_owned();
-        std::thread::spawn(move || -> color_eyre::Result<()> {
-            let mut border = Self {
-                hwnd: 0,
+        std::thread::spawn(move || {
+            let border = Arc::new(Self {
+                hwnd: AtomicIsize::new(0),
                 id: container_id,
-                monitor_idx: Some(monitor_idx),
-                render_target: None,
-                tracking_hwnd,
-                window_rect: WindowsApi::window_rect(tracking_hwnd).unwrap_or_default(),
-                rendered_rect: Rect::default(),
-                window_kind: WindowKind::Unfocused,
-                style: STYLE.load(),
-                width: BORDER_WIDTH.load(Ordering::Relaxed),
-                offset: BORDER_OFFSET.load(Ordering::Relaxed),
-                brush_properties: Default::default(),
-                rounded_rect: Default::default(),
-                brushes: HashMap::new(),
-                is_destroying: Arc::new(AtomicBool::new(false)),
+                monitor_idx: Mutex::new(Some(monitor_idx)),
+                tracking_hwnd: AtomicIsize::new(tracking_hwnd),
+                window_rect: Mutex::new(WindowsApi::window_rect(tracking_hwnd).unwrap_or_default()),
+                window_kind: AtomicCell::new(WindowKind::Unfocused),
+                is_destroying: AtomicBool::new(false),
+                pending_invalidate: AtomicBool::new(false),
+                render_state: Mutex::new(BorderRenderState {
+                    render_target: None,
+                    rendered_rect: Rect::default(),
+                    style: STYLE.load(),
+                    width: BORDER_WIDTH.load(Ordering::Relaxed),
+                    offset: BORDER_OFFSET.load(Ordering::Relaxed),
+                    brush_properties: Default::default(),
+                    rounded_rect: Default::default(),
+                    brushes: HashMap::new(),
+                }),
+            });
+
+            // `border` lives on the heap behind `Arc` for the entire lifetime of this thread.
+            // `GWLP_USERDATA` receives `Arc::as_ptr(&border)` and is cleared before this thread
+            // drops `border`.
+            let border_pointer = Arc::as_ptr(&border);
+            let hwnd = match WindowsApi::create_border_window(
+                PCWSTR(name.as_ptr()),
+                instance,
+                border_pointer,
+            ) {
+                Ok(hwnd) => hwnd,
+                Err(error) => {
+                    let _ = border_sender.send(Err(error));
+                    return;
+                }
             };
 
-            let border_pointer = &raw mut border;
-            let hwnd =
-                WindowsApi::create_border_window(PCWSTR(name.as_ptr()), instance, border_pointer)?;
+            border.hwnd.store(hwnd, Ordering::Release);
 
-            let boxed = unsafe {
-                (*border_pointer).hwnd = hwnd;
-                Box::from_raw(border_pointer)
-            };
-            border_sender.send(boxed)?;
+            // I have literally no idea, apparently this is to get rid of the black pixels
+            // around the edges of rounded corners? @lukeyou05 borrowed this from PowerToys
+            unsafe {
+                let pos: i32 = -GetSystemMetrics(SM_CXVIRTUALSCREEN) - 8;
+                let hrgn = CreateRectRgn(pos, 0, pos + 1, 1);
+                let mut bh: DWM_BLURBEHIND = Default::default();
+                if !hrgn.is_invalid() {
+                    bh = DWM_BLURBEHIND {
+                        dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
+                        fEnable: TRUE,
+                        hRgnBlur: hrgn,
+                        fTransitionOnMaximized: FALSE,
+                    };
+                }
+
+                let _ = DwmEnableBlurBehindWindow(border.hwnd(), &bh);
+                if !hrgn.is_invalid() {
+                    let _ = DeleteObject(hrgn.into());
+                }
+            }
+
+            if let Err(error) = border.update_brushes() {
+                unsafe {
+                    SetWindowLongPtrW(border.hwnd(), GWLP_USERDATA, 0);
+                    let _ = DestroyWindow(border.hwnd());
+                }
+                let _ = border_sender.send(Err(error));
+                return;
+            }
+
+            let handle = BorderHandle::from_arc(Arc::clone(&border));
+            if border_sender.send(Ok(handle)).is_err() {
+                unsafe {
+                    SetWindowLongPtrW(border.hwnd(), GWLP_USERDATA, 0);
+                    let _ = DestroyWindow(border.hwnd());
+                }
+                return;
+            }
 
             let mut msg: MSG = MSG::default();
 
@@ -344,41 +474,25 @@ impl Border {
                 }
             }
 
-            Ok(())
+            // Defensive barrier: ensure GWLP_USERDATA is cleared before dropping this thread's Arc.
+            unsafe {
+                SetWindowLongPtrW(border.hwnd(), GWLP_USERDATA, 0);
+            }
+            drop(border);
         });
 
-        let mut border = border_receiver.recv()?;
+        let border = border_receiver.recv()??;
         tracing::trace!(
             "border {}: created for {id} to track {tracking_hwnd}",
-            border.hwnd
+            border.raw_hwnd()
         );
-
-        // I have literally no idea, apparently this is to get rid of the black pixels
-        // around the edges of rounded corners? @lukeyou05 borrowed this from PowerToys
-        unsafe {
-            let pos: i32 = -GetSystemMetrics(SM_CXVIRTUALSCREEN) - 8;
-            let hrgn = CreateRectRgn(pos, 0, pos + 1, 1);
-            let mut bh: DWM_BLURBEHIND = Default::default();
-            if !hrgn.is_invalid() {
-                bh = DWM_BLURBEHIND {
-                    dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
-                    fEnable: TRUE,
-                    hRgnBlur: hrgn,
-                    fTransitionOnMaximized: FALSE,
-                };
-            }
-
-            let _ = DwmEnableBlurBehindWindow(border.hwnd(), &bh);
-        }
-
-        border.update_brushes()?;
 
         Ok(border)
     }
 
-    pub fn update_brushes(&mut self) -> color_eyre::Result<()> {
+    pub fn update_brushes(&self) -> color_eyre::Result<()> {
         let hwnd_render_target_properties = D2D1_HWND_RENDER_TARGET_PROPERTIES {
-            hwnd: HWND(windows_api::as_ptr!(self.hwnd)),
+            hwnd: HWND(windows_api::as_ptr!(self.raw_hwnd())),
             pixelSize: Default::default(),
             presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
         };
@@ -399,7 +513,9 @@ impl Border {
                 .CreateHwndRenderTarget(&render_target_properties, &hwnd_render_target_properties)
         } {
             Ok(render_target) => unsafe {
-                self.brush_properties = *BRUSH_PROPERTIES.deref();
+                let mut rs = self.render_state.lock();
+                rs.brush_properties = *BRUSH_PROPERTIES.deref();
+                let brush_properties = rs.brush_properties;
                 for window_kind in [
                     WindowKind::Single,
                     WindowKind::Stack,
@@ -417,18 +533,18 @@ impl Border {
                     };
 
                     if let Ok(brush) =
-                        render_target.CreateSolidColorBrush(&color, Some(&self.brush_properties))
+                        render_target.CreateSolidColorBrush(&color, Some(&brush_properties))
                     {
-                        self.brushes.insert(window_kind, brush);
+                        rs.brushes.insert(window_kind, brush);
                     }
                 }
 
                 render_target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
-                self.render_target = Some(RenderTarget(render_target));
+                rs.render_target = Some(RenderTarget(render_target));
 
-                self.rounded_rect = {
-                    let radius = 8.0 + self.width as f32 / 2.0;
+                rs.rounded_rect = {
+                    let radius = 8.0 + rs.width as f32 / 2.0;
                     D2D1_ROUNDED_RECT {
                         rect: Default::default(),
                         radiusX: radius,
@@ -451,7 +567,7 @@ impl Border {
 
         // WM_DESTROY will clear GWLP_USERDATA and drop the render target before D2D
         // frees its internal HwndPresenter during WM_NCDESTROY
-        WindowsApi::close_window(self.hwnd)
+        WindowsApi::close_window(self.raw_hwnd())
     }
 
     /// Post a message to the border's own message loop thread requesting a brush update.
@@ -469,19 +585,21 @@ impl Border {
     }
 
     pub fn set_position(&self, rect: &Rect, reference_hwnd: isize) -> color_eyre::Result<()> {
+        let (width, offset) = {
+            let rs = self.render_state.lock();
+            (rs.width, rs.offset)
+        };
         let mut rect = *rect;
-        rect.add_margin(self.width);
-        rect.add_padding(-self.offset);
+        rect.add_margin(width);
+        rect.add_padding(-offset);
 
         // a border that is held is put where it is to be and left hidden: it is
         // shown along with its window, not when it is created
         let show = !crate::border_manager::is_held(reference_hwnd);
-        tracing::trace!(
-            "border {}: set to {rect:?} above {reference_hwnd}, shown: {show}",
-            self.hwnd
-        );
-        WindowsApi::set_border_pos(self.hwnd, &rect, reference_hwnd, show)?;
-        tracing::trace!("border {}: put in place", self.hwnd);
+        let hwnd = self.raw_hwnd();
+        tracing::trace!("border {hwnd}: set to {rect:?} above {reference_hwnd}, shown: {show}");
+        WindowsApi::set_border_pos(hwnd, &rect, reference_hwnd, show)?;
+        tracing::trace!("border {hwnd}: put in place");
 
         Ok(())
     }
@@ -519,19 +637,20 @@ impl Border {
                     }
                 },
                 WM_CREATE => {
-                    let mut border_pointer: *mut Border =
+                    let mut border_pointer: *const Border =
                         GetWindowLongPtrW(window, GWLP_USERDATA) as _;
 
                     if border_pointer.is_null() {
                         let create_struct: *mut CREATESTRUCTW = lparam.0 as *mut _;
-                        border_pointer = (*create_struct).lpCreateParams as *mut _;
+                        border_pointer = (*create_struct).lpCreateParams as *const _;
                         SetWindowLongPtrW(window, GWLP_USERDATA, border_pointer as _);
                     }
 
                     LRESULT(0)
                 }
                 EVENT_OBJECT_DESTROY => {
-                    let border_pointer: *mut Border = GetWindowLongPtrW(window, GWLP_USERDATA) as _;
+                    let border_pointer: *const Border =
+                        GetWindowLongPtrW(window, GWLP_USERDATA) as _;
 
                     if border_pointer.is_null() {
                         return LRESULT(0);
@@ -544,17 +663,19 @@ impl Border {
                     LRESULT(0)
                 }
                 EVENT_OBJECT_LOCATIONCHANGE => {
-                    let border_pointer: *mut Border = GetWindowLongPtrW(window, GWLP_USERDATA) as _;
+                    let border_pointer: *const Border =
+                        GetWindowLongPtrW(window, GWLP_USERDATA) as _;
 
                     if border_pointer.is_null() {
                         return LRESULT(0);
                     }
 
-                    if (*border_pointer).is_destroying.load(Ordering::Acquire) {
+                    let border = &*border_pointer;
+                    if border.is_destroying.load(Ordering::Acquire) {
                         return LRESULT(0);
                     }
 
-                    let reference_hwnd = (*border_pointer).tracking_hwnd;
+                    let reference_hwnd = border.tracking_hwnd();
 
                     // The window is hidden while a ghost stands in for it, and
                     // is not where the ghost is, which is where the border
@@ -567,7 +688,7 @@ impl Border {
                     }
 
                     let rect = WindowsApi::window_rect(reference_hwnd).unwrap_or_default();
-                    apply_tracked_rect(border_pointer, rect);
+                    apply_tracked_rect(border, rect);
                     LRESULT(0)
                 }
                 WM_ANIMATE_RECT => {
@@ -578,17 +699,19 @@ impl Border {
                         return LRESULT(0);
                     };
 
-                    let border_pointer: *mut Border = GetWindowLongPtrW(window, GWLP_USERDATA) as _;
+                    let border_pointer: *const Border =
+                        GetWindowLongPtrW(window, GWLP_USERDATA) as _;
 
                     if border_pointer.is_null() {
                         return LRESULT(0);
                     }
 
-                    if (*border_pointer).is_destroying.load(Ordering::Acquire) {
+                    let border = &*border_pointer;
+                    if border.is_destroying.load(Ordering::Acquire) {
                         return LRESULT(0);
                     }
 
-                    apply_tracked_rect(border_pointer, rect);
+                    apply_tracked_rect(border, rect);
                     LRESULT(0)
                 }
                 WM_PAINT => {
@@ -601,7 +724,7 @@ impl Border {
                     }
 
                     if let Ok(rect) = WindowsApi::window_rect(window.0 as isize) {
-                        let border_pointer: *mut Border =
+                        let border_pointer: *const Border =
                             GetWindowLongPtrW(window, GWLP_USERDATA) as _;
 
                         if border_pointer.is_null() {
@@ -612,7 +735,8 @@ impl Border {
                             return LRESULT(0);
                         }
 
-                        if (*border_pointer).is_destroying.load(Ordering::Acquire) {
+                        let border = &*border_pointer;
+                        if border.is_destroying.load(Ordering::Acquire) {
                             tracing::trace!(
                                 "border {}: not painted, it is being destroyed",
                                 window.0 as isize
@@ -620,28 +744,28 @@ impl Border {
                             return LRESULT(0);
                         }
 
-                        let reference_hwnd = (*border_pointer).tracking_hwnd;
+                        let reference_hwnd = border.tracking_hwnd();
 
                         // Update position to update the ZOrder
-                        let border_window_rect = (*border_pointer).window_rect;
+                        let border_window_rect = border.window_rect();
 
                         tracing::trace!("updating border position");
-                        if let Err(error) =
-                            (*border_pointer).set_position(&border_window_rect, reference_hwnd)
+                        if let Err(error) = border.set_position(&border_window_rect, reference_hwnd)
                         {
                             tracing::error!("failed to update border position {error}");
                         }
 
-                        if (*border_pointer).render_target.is_none() {
+                        let mut rs = border.render_state.lock();
+                        if rs.render_target.is_none() {
                             tracing::trace!(
                                 "border {}: not painted, it has no render target",
                                 window.0 as isize
                             );
                         }
 
-                        if let Some(render_target) = (*border_pointer).render_target.as_ref() {
+                        if rs.render_target.is_some() {
                             // double-check destruction flag before rendering
-                            if (*border_pointer).is_destroying.load(Ordering::Acquire) {
+                            if border.is_destroying.load(Ordering::Acquire) {
                                 tracing::trace!(
                                     "border {}: not painted, it is being destroyed",
                                     window.0 as isize
@@ -649,34 +773,48 @@ impl Border {
                                 return LRESULT(0);
                             }
 
-                            (*border_pointer).width = BORDER_WIDTH.load(Ordering::Relaxed);
-                            (*border_pointer).offset = BORDER_OFFSET.load(Ordering::Relaxed);
+                            let border_width = BORDER_WIDTH.load(Ordering::Relaxed);
+                            let border_offset = BORDER_OFFSET.load(Ordering::Relaxed);
+                            rs.width = border_width;
+                            rs.offset = border_offset;
 
-                            let border_width = (*border_pointer).width;
-                            let border_offset = (*border_pointer).offset;
-
-                            (*border_pointer).rounded_rect.rect = D2D_RECT_F {
+                            rs.rounded_rect.rect = D2D_RECT_F {
                                 left: (border_width / 2 - border_offset) as f32,
                                 top: (border_width / 2 - border_offset) as f32,
                                 right: (rect.right - border_width / 2 + border_offset) as f32,
                                 bottom: (rect.bottom - border_width / 2 + border_offset) as f32,
                             };
 
-                            let _ = render_target.Resize(&D2D_SIZE_U {
-                                width: rect.right as u32,
-                                height: rect.bottom as u32,
-                            });
+                            rs.style = STYLE.load();
+                            let rounded_rect = rs.rounded_rect;
+                            let style = match rs.style {
+                                BorderStyle::System => {
+                                    if *WINDOWS_11 {
+                                        BorderStyle::Rounded
+                                    } else {
+                                        BorderStyle::Square
+                                    }
+                                }
+                                BorderStyle::Rounded => BorderStyle::Rounded,
+                                BorderStyle::Square => BorderStyle::Square,
+                            };
 
-                            // Get window kind and color
-                            let window_kind = (*border_pointer).window_kind;
-                            if !(*border_pointer).brushes.contains_key(&window_kind) {
+                            let window_kind = border.window_kind();
+                            if !rs.brushes.contains_key(&window_kind) {
                                 tracing::trace!(
                                     "border {}: not painted, it has no brush for {window_kind:?}",
                                     window.0 as isize
                                 );
                             }
 
-                            if let Some(brush) = (*border_pointer).brushes.get(&window_kind) {
+                            if let (Some(render_target), Some(brush)) =
+                                (rs.render_target.as_ref(), rs.brushes.get(&window_kind))
+                            {
+                                let _ = render_target.Resize(&D2D_SIZE_U {
+                                    width: rect.right as u32,
+                                    height: rect.bottom as u32,
+                                });
+
                                 tracing::trace!(
                                     "border {}: painting {window_kind:?}",
                                     window.0 as isize
@@ -684,25 +822,10 @@ impl Border {
                                 render_target.BeginDraw();
                                 render_target.Clear(None);
 
-                                (*border_pointer).style = STYLE.load();
-
-                                // Calculate border radius based on style
-                                let style = match (*border_pointer).style {
-                                    BorderStyle::System => {
-                                        if *WINDOWS_11 {
-                                            BorderStyle::Rounded
-                                        } else {
-                                            BorderStyle::Square
-                                        }
-                                    }
-                                    BorderStyle::Rounded => BorderStyle::Rounded,
-                                    BorderStyle::Square => BorderStyle::Square,
-                                };
-
                                 match style {
                                     BorderStyle::Rounded => {
                                         render_target.DrawRoundedRectangle(
-                                            &(*border_pointer).rounded_rect,
+                                            &rounded_rect,
                                             brush,
                                             border_width as f32,
                                             None,
@@ -710,7 +833,7 @@ impl Border {
                                     }
                                     BorderStyle::Square => {
                                         render_target.DrawRectangle(
-                                            &(*border_pointer).rounded_rect.rect,
+                                            &rounded_rect.rect,
                                             brush,
                                             border_width as f32,
                                             None,
@@ -727,32 +850,89 @@ impl Border {
                     LRESULT(0)
                 }
                 WM_INVALIDATE => {
-                    let _ = InvalidateRect(Option::from(window), None, false);
+                    let border_pointer: *const Border =
+                        GetWindowLongPtrW(window, GWLP_USERDATA) as _;
+                    if WindowsApi::is_window_visible(window.0 as isize) {
+                        if !border_pointer.is_null() {
+                            (*border_pointer)
+                                .pending_invalidate
+                                .store(false, Ordering::Release);
+                        }
+                        let _ = InvalidateRect(Option::from(window), None, false);
+                    } else if !border_pointer.is_null() {
+                        // In Async window handling mode, `PostMessageW(WM_INVALIDATE)` can run
+                        // before `SetWindowPos(..., SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS)` sets
+                        // WS_VISIBLE. Defer invalidation until visibility completes.
+                        (*border_pointer)
+                            .pending_invalidate
+                            .store(true, Ordering::Release);
+                    }
                     LRESULT(0)
                 }
+                WM_WINDOWPOSCHANGED => {
+                    let result = DefWindowProcW(window, message, wparam, lparam);
+                    let border_pointer: *const Border =
+                        GetWindowLongPtrW(window, GWLP_USERDATA) as _;
+                    if !border_pointer.is_null() {
+                        let border = &*border_pointer;
+                        if !border.is_destroying.load(Ordering::Acquire)
+                            && WindowsApi::is_window_visible(window.0 as isize)
+                            && border.pending_invalidate.swap(false, Ordering::AcqRel)
+                        {
+                            let _ = InvalidateRect(Option::from(window), None, false);
+                        }
+                    }
+                    result
+                }
+                WM_SHOWWINDOW => {
+                    let result = DefWindowProcW(window, message, wparam, lparam);
+                    if wparam.0 != 0 {
+                        let border_pointer: *const Border =
+                            GetWindowLongPtrW(window, GWLP_USERDATA) as _;
+                        if !border_pointer.is_null() {
+                            let border = &*border_pointer;
+                            if !border.is_destroying.load(Ordering::Acquire)
+                                && border.pending_invalidate.load(Ordering::Acquire)
+                            {
+                                border.invalidate();
+                            }
+                        }
+                    }
+                    result
+                }
                 WM_UPDATE_BRUSHES => {
-                    let border_pointer: *mut Border = GetWindowLongPtrW(window, GWLP_USERDATA) as _;
+                    let border_pointer: *const Border =
+                        GetWindowLongPtrW(window, GWLP_USERDATA) as _;
                     if border_pointer.is_null() {
                         return LRESULT(0);
                     }
-                    if (*border_pointer).is_destroying.load(Ordering::Acquire) {
+                    let border = &*border_pointer;
+                    if border.is_destroying.load(Ordering::Acquire) {
                         return LRESULT(0);
                     }
-                    if let Err(error) = (*border_pointer).update_brushes() {
+                    if let Err(error) = border.update_brushes() {
                         tracing::error!("failed to update brushes: {error}");
                     }
-                    (*border_pointer).invalidate();
+                    border.invalidate();
                     LRESULT(0)
                 }
                 WM_DESTROY => {
-                    let border_pointer: *mut Border = GetWindowLongPtrW(window, GWLP_USERDATA) as _;
+                    let border_pointer: *const Border =
+                        GetWindowLongPtrW(window, GWLP_USERDATA) as _;
                     if !border_pointer.is_null() {
-                        (*border_pointer).render_target = None;
-                        (*border_pointer).brushes.clear();
+                        let border = &*border_pointer;
+                        border.is_destroying.store(true, Ordering::Release);
+                        let mut rs = border.render_state.lock();
+                        rs.render_target = None;
+                        rs.brushes.clear();
                         SetWindowLongPtrW(window, GWLP_USERDATA, 0);
                     }
                     PostQuitMessage(0);
                     LRESULT(0)
+                }
+                WM_NCDESTROY => {
+                    SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+                    DefWindowProcW(window, message, wparam, lparam)
                 }
                 _ => DefWindowProcW(window, message, wparam, lparam),
             }
@@ -831,10 +1011,10 @@ mod tests {
         let previous = crate::WINDOW_HANDLING_BEHAVIOUR.load();
         crate::WINDOW_HANDLING_BEHAVIOUR.store(handling);
 
-        let mut border =
+        let border =
             Border::create("komorebi-border-test", tracked_hwnd, 0).expect("a border to paint");
         let rect = rect(200, 200, 400, 300);
-        border.window_rect = rect;
+        border.set_window_rect(rect);
 
         // as the border manager makes a border for a window
         border
@@ -845,18 +1025,54 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(500));
 
         // the paint sizes what it draws to its window, which it does for nothing else
-        let painted =
-            unsafe { std::ptr::read_volatile(&raw const border.rounded_rect.rect.right) } > 0.0;
+        let painted = border.render_state.lock().rounded_rect.rect.right > 0.0;
 
         crate::WINDOW_HANDLING_BEHAVIOUR.store(previous);
 
-        let border = Box::into_raw(border);
+        let _ = border.destroy();
+        drop(border);
         unsafe {
-            let _ = (*border).destroy();
             let _ = DestroyWindow(tracked);
         }
 
         painted
+    }
+
+    #[test]
+    fn lamport_replay_b1_border_heap_ownership_drop_safety() {
+        let shared = Arc::new(Border::from(0));
+        let weak = Arc::downgrade(&shared);
+        let handle = BorderHandle::from_arc(Arc::clone(&shared));
+
+        assert_eq!(Arc::strong_count(&shared), 2);
+        handle.set_window_kind(WindowKind::Floating);
+        handle.set_tracking_hwnd(1234);
+        handle.set_monitor_idx(Some(1));
+        handle.set_window_rect(rect(10, 20, 300, 400));
+
+        // Simulate concurrent reads on the border's WndProc thread while manager drops its handle.
+        let worker = std::thread::spawn(move || {
+            assert_eq!(shared.window_kind(), WindowKind::Floating);
+            assert_eq!(shared.tracking_hwnd(), 1234);
+            assert_eq!(shared.monitor_idx(), Some(1));
+            assert_eq!(shared.window_rect(), rect(10, 20, 300, 400));
+            // Keep worker Arc alive until manager drops its BorderHandle
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(
+                shared.is_destroying.load(Ordering::Acquire),
+                "Dropping BorderHandle must signal is_destroying for the worker thread"
+            );
+            assert_eq!(Arc::strong_count(&shared), 1);
+            drop(shared);
+        });
+
+        drop(handle);
+        assert!(worker.join().is_ok());
+        assert_eq!(
+            weak.strong_count(),
+            0,
+            "Border must be heap-freed once both handle and worker thread exit"
+        );
     }
 
     #[test]
