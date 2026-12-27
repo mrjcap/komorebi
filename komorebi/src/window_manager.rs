@@ -2735,6 +2735,19 @@ impl WindowManager {
         &mut self,
         direction: CycleDirection,
     ) -> eyre::Result<()> {
+        let focused_hwnd = if self.focused_workspace()?.floating_windows().len() > 1 {
+            WindowsApi::foreground_window()?
+        } else {
+            return Ok(());
+        };
+        self.focus_floating_window_in_cycle_direction_for_hwnd(direction, focused_hwnd)
+    }
+
+    fn focus_floating_window_in_cycle_direction_for_hwnd(
+        &mut self,
+        direction: CycleDirection,
+        focused_hwnd: isize,
+    ) -> eyre::Result<()> {
         let mouse_follows_focus = self.mouse_follows_focus;
         let focused_workspace = self.focused_workspace_mut()?;
 
@@ -2742,7 +2755,6 @@ impl WindowManager {
         let len = focused_workspace.floating_windows().len();
 
         if len > 1 {
-            let focused_hwnd = WindowsApi::foreground_window()?;
             for (idx, window) in focused_workspace.floating_windows().iter().enumerate() {
                 if window.hwnd == focused_hwnd {
                     match direction {
@@ -3236,6 +3248,10 @@ impl WindowManager {
     #[tracing::instrument(skip(self))]
     pub fn toggle_float(&mut self, force_float: bool) -> eyre::Result<()> {
         let hwnd = WindowsApi::foreground_window()?;
+        self.toggle_float_for_hwnd(force_float, hwnd)
+    }
+
+    fn toggle_float_for_hwnd(&mut self, force_float: bool, hwnd: isize) -> eyre::Result<()> {
         let workspace = self.focused_workspace_mut()?;
         if workspace.monocle_container.is_some() {
             tracing::warn!("ignoring toggle-float command while workspace has a monocle container");
@@ -6481,18 +6497,18 @@ mod tests {
     fn test_ext06_focus_floating_cycle_next_from_index_zero_does_not_underflow() {
         let (mut wm, _ctx) = setup_window_manager();
         let mut m = make_test_monitor(0);
-        let fg_hwnd = WindowsApi::foreground_window().unwrap_or(0);
+        let fg_hwnd = 9001isize;
         {
             let ws = m.focused_workspace_mut().unwrap();
             ws.floating_windows_mut().push_back(Window::from(fg_hwnd));
             ws.floating_windows_mut()
-                .push_back(Window::from(fg_hwnd.wrapping_add(1)));
+                .push_back(Window::from(fg_hwnd + 1));
             ws.floating_windows.focus(0);
         }
         wm.monitors_mut().push_back(m);
 
         // Must not underflow (0usize - 1) and must advance focus to index 1
-        let _ = wm.focus_floating_window_in_cycle_direction(CycleDirection::Next);
+        let _ = wm.focus_floating_window_in_cycle_direction_for_hwnd(CycleDirection::Next, fg_hwnd);
         assert_eq!(
             wm.focused_workspace()
                 .unwrap()
@@ -6602,18 +6618,18 @@ mod tests {
     fn test_ext06_toggle_float_force_float_on_already_floating_is_noop() {
         let (mut wm, _ctx) = setup_window_manager();
         let mut m = make_test_monitor(0);
-        let fg_hwnd = WindowsApi::foreground_window().unwrap_or(0);
+        let fg_hwnd = 9002isize;
         {
             let ws = m.focused_workspace_mut().unwrap();
             ws.floating_windows_mut().push_back(Window::from(fg_hwnd));
             ws.floating_windows.focus(0);
             ws.layer = WorkspaceLayer::Floating;
-            ws.add_container_to_back(make_container_with_hwnd(fg_hwnd.wrapping_add(100)));
+            ws.add_container_to_back(make_container_with_hwnd(fg_hwnd + 100));
         }
         wm.monitors_mut().push_back(m);
 
         // toggle_float(true) when foreground window is already floating must be a no-op
-        wm.toggle_float(true).unwrap();
+        wm.toggle_float_for_hwnd(true, fg_hwnd).unwrap();
         let ws = wm.focused_workspace().unwrap();
         assert_eq!(ws.floating_windows().len(), 1);
         assert_eq!(ws.containers().len(), 1);
