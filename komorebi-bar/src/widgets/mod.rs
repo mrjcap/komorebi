@@ -36,7 +36,7 @@ pub static ICONS_CACHE: IconsCache = IconsCache::new();
 #[allow(clippy::type_complexity)]
 pub struct IconsCache {
     textures: LazyLock<RwLock<(Option<Context>, HashMap<ImageIconId, TextureHandle>)>>,
-    images: LazyLock<RwLock<HashMap<ImageIconId, Arc<ColorImage>>>>,
+    images: LazyLock<RwLock<HashMap<ImageIconId, Option<Arc<ColorImage>>>>>,
 }
 
 impl IconsCache {
@@ -85,14 +85,26 @@ impl IconsCache {
         textures_lock.1.insert(id, texture);
     }
 
-    /// Returns the cached image for the given icon ID, if available.
-    pub fn get_image(&self, id: &ImageIconId) -> Option<Arc<ColorImage>> {
+    /// Returns the cached image lookup result for the given icon ID:
+    /// `None` if not yet cached, `Some(None)` if negatively cached (failed lookup),
+    /// or `Some(Some(img))` on a positive hit.
+    pub fn get_image_entry(&self, id: &ImageIconId) -> Option<Option<Arc<ColorImage>>> {
         self.images.read().unwrap().get(id).cloned()
     }
 
     /// Caches a raw [`ColorImage`] associated with the given icon ID.
+    #[allow(dead_code)]
     pub fn insert_image(&self, id: ImageIconId, image: Arc<ColorImage>) {
-        self.images.write().unwrap().insert(id, image);
+        self.insert_image_entry(id, Some(image));
+    }
+
+    /// Caches either a loaded image (`Some`) or a negative lookup (`None`) with bounded capacity.
+    pub fn insert_image_entry(&self, id: ImageIconId, image: Option<Arc<ColorImage>>) {
+        let mut images = self.images.write().unwrap();
+        if images.len() >= 1024 && !images.contains_key(&id) {
+            images.clear();
+        }
+        images.insert(id, image);
     }
 
     /// Removes the cached image and texture for the given icon ID.
@@ -126,7 +138,8 @@ impl ImageIcon {
     }
 
     /// Loads an [`ImageIcon`] from [`ICONS_CACHE`] or calls `loader` if not cached.
-    /// The loaded image is converted to a [`ColorImage`], cached, and returned.
+    /// Negative lookups (`None`) are also cached so iconless/UWP/elevated HWNDs do not
+    /// re-run Win32/GDI icon extraction on every notification.
     #[inline]
     pub fn try_load<F, I>(id: impl Into<ImageIconId>, loader: F) -> Option<Self>
     where
@@ -134,12 +147,20 @@ impl ImageIcon {
         I: Into<RgbaImage>,
     {
         let id = id.into();
-        let image = ICONS_CACHE.get_image(&id).or_else(|| {
-            let img = loader()?;
-            let img = Arc::new(rgba_to_color_image(&img.into()));
-            ICONS_CACHE.insert_image(id.clone(), img.clone());
-            Some(img)
-        })?;
+        let image = match ICONS_CACHE.get_image_entry(&id) {
+            Some(entry) => entry?,
+            None => match loader() {
+                Some(img) => {
+                    let img = Arc::new(rgba_to_color_image(&img.into()));
+                    ICONS_CACHE.insert_image_entry(id.clone(), Some(img.clone()));
+                    img
+                }
+                None => {
+                    ICONS_CACHE.insert_image_entry(id, None);
+                    return None;
+                }
+            },
+        };
 
         Some(ImageIcon::new(id, image))
     }

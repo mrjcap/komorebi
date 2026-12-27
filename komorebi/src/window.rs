@@ -53,6 +53,7 @@ use serde::Serialize;
 use serde::Serializer;
 use serde::ser::SerializeStruct;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::convert::TryFrom;
 use std::fmt::Display;
 use std::fmt::Formatter;
@@ -77,10 +78,12 @@ struct WindowMeta {
 lazy_static! {
     static ref WINDOW_META_CACHE: Mutex<HashMap<(isize, u32), WindowMeta>> =
         Mutex::new(HashMap::new());
+    static ref SLOW_APP_COMPENSATED: Mutex<HashSet<isize>> = Mutex::new(HashSet::new());
 }
 
 pub fn evict_meta_cache(hwnd: isize) {
     WINDOW_META_CACHE.lock().retain(|&(h, _), _| h != hwnd);
+    SLOW_APP_COMPENSATED.lock().remove(&hwnd);
 }
 pub static MINIMUM_HEIGHT: AtomicI32 = AtomicI32::new(0);
 
@@ -452,7 +455,13 @@ impl Window {
                 }
             );
             live_resize::sent(self.hwnd, layout);
-            return WindowsApi::position_window(self.hwnd, layout, top, true);
+            return WindowsApi::position_window_with_rect(
+                self.hwnd,
+                layout,
+                &window_rect,
+                top,
+                true,
+            );
         }
 
         // a command that resizes windows puts them where they go at once: one that is on its
@@ -463,7 +472,13 @@ impl Window {
                 AnimationEngine::cancel(&key);
             }
 
-            return WindowsApi::position_window(self.hwnd, layout, top, true);
+            return WindowsApi::position_window_with_rect(
+                self.hwnd,
+                layout,
+                &window_rect,
+                top,
+                true,
+            );
         }
 
         let animation_enabled = ANIMATION_ENABLED_PER_ANIMATION.lock();
@@ -488,7 +503,7 @@ impl Window {
 
             AnimationEngine::animate(render_dispatcher, duration)
         } else {
-            WindowsApi::position_window(self.hwnd, layout, top, true)
+            WindowsApi::position_window_with_rect(self.hwnd, layout, &window_rect, top, true)
         }
     }
 
@@ -512,17 +527,24 @@ impl Window {
         }
 
         let mut programmatically_hidden_hwnds = HIDDEN_HWNDS.lock();
-        if !programmatically_hidden_hwnds.contains(&self.hwnd) {
-            programmatically_hidden_hwnds.push(self.hwnd);
+        let already_hidden = programmatically_hidden_hwnds.contains(&self.hwnd);
+        let hiding_behaviour = HIDING_BEHAVIOUR.lock();
+
+        if already_hidden && matches!(*hiding_behaviour, HidingBehaviour::Cloak) {
+            return;
         }
 
-        let hiding_behaviour = HIDING_BEHAVIOUR.lock();
+        if !already_hidden {
+            programmatically_hidden_hwnds.push(self.hwnd);
+        }
 
         #[allow(deprecated)]
         match *hiding_behaviour {
             HidingBehaviour::Hide => {
                 WindowsApi::hide_window(self.hwnd);
-                cloaked::record(&programmatically_hidden_hwnds);
+                if !already_hidden {
+                    cloaked::record(&programmatically_hidden_hwnds);
+                }
             }
             HidingBehaviour::Minimize => WindowsApi::minimize_window(self.hwnd),
             HidingBehaviour::Cloak => {
@@ -547,12 +569,15 @@ impl Window {
         }
 
         let mut programmatically_hidden_hwnds = HIDDEN_HWNDS.lock();
-        if let Some(idx) = programmatically_hidden_hwnds
+        let was_hidden = if let Some(idx) = programmatically_hidden_hwnds
             .iter()
             .position(|&hwnd| hwnd == self.hwnd)
         {
             programmatically_hidden_hwnds.remove(idx);
-        }
+            true
+        } else {
+            false
+        };
 
         let hiding_behaviour = HIDING_BEHAVIOUR.lock();
 
@@ -560,14 +585,18 @@ impl Window {
         match *hiding_behaviour {
             HidingBehaviour::Hide => {
                 WindowsApi::restore_window(self.hwnd);
-                cloaked::record(&programmatically_hidden_hwnds);
+                if was_hidden {
+                    cloaked::record(&programmatically_hidden_hwnds);
+                }
             }
             HidingBehaviour::Minimize => {
                 WindowsApi::restore_window(self.hwnd);
             }
             HidingBehaviour::Cloak => {
                 SetCloak(self.hwnd(), 1, 0);
-                cloaked::record(&programmatically_hidden_hwnds);
+                if was_hidden {
+                    cloaked::record(&programmatically_hidden_hwnds);
+                }
             }
         }
         if restore_border {
@@ -917,48 +946,85 @@ impl Window {
         event: Option<WindowManagerEvent>,
         debug: &mut RuleDebug,
     ) -> eyre::Result<bool> {
+        let mut matched_ignore = false;
+        self.should_manage_inner(event, Some(debug), &mut matched_ignore)
+    }
+
+    /// Hot-path variant for `process_event` that avoids populating `RuleDebug` string clones
+    /// and skips dead `FLOATING_APPLICATIONS` scans.
+    pub fn should_manage_for_event(
+        self,
+        event: WindowManagerEvent,
+        matched_ignore: &mut bool,
+    ) -> eyre::Result<bool> {
+        self.should_manage_inner(Some(event), None, matched_ignore)
+    }
+
+    fn should_manage_inner(
+        self,
+        event: Option<WindowManagerEvent>,
+        mut debug: Option<&mut RuleDebug>,
+        matched_ignore: &mut bool,
+    ) -> eyre::Result<bool> {
         if !self.is_window() {
             return Ok(false);
         }
 
-        debug.is_window = true;
-
-        let rect = WindowsApi::window_rect(self.hwnd).unwrap_or_default();
-
-        if rect.right < MINIMUM_WIDTH.load(Ordering::SeqCst) {
-            return Ok(false);
+        if let Some(d) = debug.as_deref_mut() {
+            d.is_window = true;
         }
 
-        debug.has_minimum_width = true;
+        let min_width = MINIMUM_WIDTH.load(Ordering::Relaxed);
+        let min_height = MINIMUM_HEIGHT.load(Ordering::Relaxed);
+        if min_width > 0 || min_height > 0 {
+            let rect = WindowsApi::window_rect(self.hwnd).unwrap_or_default();
 
-        if rect.bottom < MINIMUM_HEIGHT.load(Ordering::SeqCst) {
-            return Ok(false);
+            if rect.right < min_width {
+                return Ok(false);
+            }
+
+            if let Some(d) = debug.as_deref_mut() {
+                d.has_minimum_width = true;
+            }
+
+            if rect.bottom < min_height {
+                return Ok(false);
+            }
+
+            if let Some(d) = debug.as_deref_mut() {
+                d.has_minimum_height = true;
+            }
+        } else if let Some(d) = debug.as_deref_mut() {
+            d.has_minimum_width = true;
+            d.has_minimum_height = true;
         }
-
-        debug.has_minimum_height = true;
 
         let Ok(title) = self.title() else {
             return Ok(false);
         };
 
-        debug.has_title = true;
-
-        let is_cloaked = self.is_cloaked().unwrap_or_default();
-
-        debug.is_cloaked = is_cloaked;
-
-        let mut allow_cloaked = false;
-
-        if let Some(event) = event
-            && matches!(
-                event,
-                WindowManagerEvent::Hide(_, _) | WindowManagerEvent::Cloak(_, _)
-            )
-        {
-            allow_cloaked = true;
+        if let Some(d) = debug.as_deref_mut() {
+            d.has_title = true;
         }
 
-        debug.allow_cloaked = allow_cloaked;
+        let allow_cloaked = event.is_some_and(|e| {
+            matches!(
+                e,
+                WindowManagerEvent::Hide(_, _) | WindowManagerEvent::Cloak(_, _)
+            )
+        });
+
+        // Skip the DWM cloak IPC when `allow_cloaked` makes its value irrelevant (unless debug).
+        let is_cloaked = if allow_cloaked && debug.is_none() {
+            false
+        } else {
+            self.is_cloaked().unwrap_or_default()
+        };
+
+        if let Some(d) = debug.as_deref_mut() {
+            d.is_cloaked = is_cloaked;
+            d.allow_cloaked = allow_cloaked;
+        }
 
         match (allow_cloaked, is_cloaked) {
             // If allowing cloaked windows, we don't need to check the cloaked status
@@ -966,18 +1032,35 @@ impl Window {
             // If not allowing cloaked windows, we need to ensure the window is not cloaked
             (false, false) => {
                 if let (Ok((exe_name, path)), Ok(class)) = (self.exe_and_path(), self.class()) {
-                    debug.title = Some(title.clone());
-                    debug.exe_name = Some(exe_name.clone());
-                    debug.class = Some(class.clone());
-                    debug.path = Some(path.clone());
+                    if let Some(d) = debug.as_deref_mut() {
+                        d.title = Some(title.clone());
+                        d.exe_name = Some(exe_name.clone());
+                        d.class = Some(class.clone());
+                        d.path = Some(path.clone());
+                    }
                     // calls for styles can fail quite often for events with windows that aren't really "windows"
                     // since we have moved up calls of should_manage to the beginning of the process_event handler,
                     // we should handle failures here gracefully to be able to continue the execution of process_event
                     if let (Ok(style), Ok(ex_style)) = (&self.style(), &self.ex_style()) {
-                        debug.window_style = Some(*style);
-                        debug.extended_window_style = Some(*ex_style);
-                        let eligible = window_is_eligible(self.hwnd, &title, &exe_name, &class, &path, style, ex_style, event, debug);
-                        debug.should_manage = eligible;
+                        if let Some(d) = debug.as_deref_mut() {
+                            d.window_style = Some(*style);
+                            d.extended_window_style = Some(*ex_style);
+                        }
+                        let eligible = window_is_eligible_inner(
+                            self.hwnd,
+                            &title,
+                            &exe_name,
+                            &class,
+                            &path,
+                            style,
+                            ex_style,
+                            event,
+                            debug.as_deref_mut(),
+                            matched_ignore,
+                        );
+                        if let Some(d) = debug {
+                            d.should_manage = eligible;
+                        }
                         return Ok(eligible);
                     }
                 }
@@ -1014,8 +1097,8 @@ pub struct RuleDebug {
     pub matches_no_titlebar: Option<MatchingRule>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn window_is_eligible(
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn window_is_eligible_inner(
     hwnd: isize,
     title: &String,
     exe_name: &String,
@@ -1024,12 +1107,15 @@ fn window_is_eligible(
     style: &WindowStyle,
     ex_style: &ExtendedWindowStyle,
     event: Option<WindowManagerEvent>,
-    debug: &mut RuleDebug,
+    mut debug: Option<&mut RuleDebug>,
+    matched_ignore: &mut bool,
 ) -> bool {
     {
         let permaignore_classes = PERMAIGNORE_CLASSES.lock();
         if permaignore_classes.contains(class) {
-            debug.matches_permaignore_class = Some(class.clone());
+            if let Some(d) = debug.as_deref_mut() {
+                d.matches_permaignore_class = Some(class.clone());
+            }
             return false;
         }
     }
@@ -1037,7 +1123,22 @@ fn window_is_eligible(
     let regex_identifiers = REGEX_IDENTIFIERS.lock();
 
     let ignore_identifiers = IGNORE_IDENTIFIERS.lock();
-    let should_ignore = if let Some(rule) = should_act(
+    let should_ignore = if let Some(d) = debug.as_deref_mut() {
+        if let Some(rule) = should_act(
+            title,
+            exe_name,
+            class,
+            path,
+            &ignore_identifiers,
+            &regex_identifiers,
+        ) {
+            d.matches_ignore_identifier = Some(rule);
+            *matched_ignore = true;
+            true
+        } else {
+            false
+        }
+    } else if should_act_matches(
         title,
         exe_name,
         class,
@@ -1045,113 +1146,213 @@ fn window_is_eligible(
         &ignore_identifiers,
         &regex_identifiers,
     ) {
-        debug.matches_ignore_identifier = Some(rule);
+        *matched_ignore = true;
         true
     } else {
         false
     };
 
-    let manage_identifiers = MANAGE_IDENTIFIERS.lock();
-    let managed_override = if let Some(rule) = should_act(
-        title,
-        exe_name,
-        class,
-        path,
-        &manage_identifiers,
-        &regex_identifiers,
-    ) {
-        debug.matches_managed_override = Some(rule);
-        true
-    } else {
-        false
-    };
+    let mut managed_override: Option<bool> = None;
+    let check_managed_override =
+        |debug: &mut Option<&mut RuleDebug>, regex_identifiers: &HashMap<String, Regex>| -> bool {
+            let manage_identifiers = MANAGE_IDENTIFIERS.lock();
+            if let Some(d) = debug.as_deref_mut() {
+                if let Some(rule) = should_act(
+                    title,
+                    exe_name,
+                    class,
+                    path,
+                    &manage_identifiers,
+                    regex_identifiers,
+                ) {
+                    d.matches_managed_override = Some(rule);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                should_act_matches(
+                    title,
+                    exe_name,
+                    class,
+                    path,
+                    &manage_identifiers,
+                    regex_identifiers,
+                )
+            }
+        };
 
-    let floating_identifiers = FLOATING_APPLICATIONS.lock();
-    if let Some(rule) = should_act(
-        title,
-        exe_name,
-        class,
-        path,
-        &floating_identifiers,
-        &regex_identifiers,
-    ) {
-        debug.matches_floating_applications = Some(rule);
+    if debug.is_some() || should_ignore {
+        managed_override = Some(check_managed_override(&mut debug, &regex_identifiers));
     }
 
-    if should_ignore && !managed_override {
-        return false;
-    }
-
-    let layered_whitelist = LAYERED_WHITELIST.lock();
-    let mut allow_layered = if let Some(rule) = should_act(
-        title,
-        exe_name,
-        class,
-        path,
-        &layered_whitelist,
-        &regex_identifiers,
-    ) {
-        debug.matches_layered_whitelist = Some(rule);
-        true
-    } else {
-        false
-    };
-
-    let known_layered_hwnds = transparency_manager::known_hwnds();
-
-    allow_layered = if known_layered_hwnds.contains(&hwnd)
-        // we always want to process hide events for windows with transparency, even on other
-        // monitors, because we don't want to be left with ghost tiles
-        || matches!(event, Some(WindowManagerEvent::Hide(_, _)))
-    {
-        debug.allow_layered_transparency = true;
-        true
-    } else {
-        allow_layered
-    };
-
-    let allow_wsl2_gui = {
-        let wsl2_ui_processes = WSL2_UI_PROCESSES.lock();
-        let allow = wsl2_ui_processes.contains(exe_name);
-        if allow {
-            debug.matches_wsl2_gui = Some(exe_name.clone())
-        }
-
-        allow
-    };
-
-    let titlebars_removed = NO_TITLEBAR.lock();
-    let allow_titlebar_removed = if let Some(rule) = should_act(
-        title,
-        exe_name,
-        class,
-        path,
-        &titlebars_removed,
-        &regex_identifiers,
-    ) {
-        debug.matches_no_titlebar = Some(rule);
-        true
-    } else {
-        false
-    };
-
-    let should_sleep = {
-        let slow_application_identifiers = SLOW_APPLICATION_IDENTIFIERS.lock();
-        should_act(
+    if let Some(d) = debug.as_deref_mut() {
+        let floating_identifiers = FLOATING_APPLICATIONS.lock();
+        if let Some(rule) = should_act(
             title,
             exe_name,
             class,
             path,
-            &slow_application_identifiers,
+            &floating_identifiers,
             &regex_identifiers,
-        )
-        .is_some()
+        ) {
+            d.matches_floating_applications = Some(rule);
+        }
+    }
+
+    if should_ignore && !managed_override.unwrap_or(false) {
+        return false;
+    }
+
+    let is_layered = ex_style.contains(ExtendedWindowStyle::LAYERED);
+    let allow_layered = if is_layered || debug.is_some() {
+        let layered_whitelist = LAYERED_WHITELIST.lock();
+        let mut allow = if let Some(d) = debug.as_deref_mut() {
+            if let Some(rule) = should_act(
+                title,
+                exe_name,
+                class,
+                path,
+                &layered_whitelist,
+                &regex_identifiers,
+            ) {
+                d.matches_layered_whitelist = Some(rule);
+                true
+            } else {
+                false
+            }
+        } else {
+            should_act_matches(
+                title,
+                exe_name,
+                class,
+                path,
+                &layered_whitelist,
+                &regex_identifiers,
+            )
+        };
+
+        if !allow
+            && (transparency_manager::contains_known_hwnd(hwnd)
+                // we always want to process hide events for windows with transparency, even on other
+                // monitors, because we don't want to be left with ghost tiles
+                || matches!(event, Some(WindowManagerEvent::Hide(_, _))))
+        {
+            if let Some(d) = debug.as_deref_mut() {
+                d.allow_layered_transparency = true;
+            }
+            allow = true;
+        }
+        allow
+    } else {
+        false
     };
 
-    drop(titlebars_removed);
-    drop(layered_whitelist);
-    drop(floating_identifiers);
-    drop(manage_identifiers);
+    let has_standard_frame =
+        style.contains(WindowStyle::CAPTION) && ex_style.contains(ExtendedWindowStyle::WINDOWEDGE);
+
+    let allow_wsl2_gui = if !has_standard_frame || debug.is_some() {
+        let wsl2_ui_processes = WSL2_UI_PROCESSES.lock();
+        let allow = wsl2_ui_processes.contains(exe_name);
+        if allow && let Some(d) = debug.as_deref_mut() {
+            d.matches_wsl2_gui = Some(exe_name.clone());
+        }
+        allow
+    } else {
+        false
+    };
+
+    let allow_titlebar_removed = if !has_standard_frame || debug.is_some() {
+        let titlebars_removed = NO_TITLEBAR.lock();
+        if let Some(d) = debug {
+            if let Some(rule) = should_act(
+                title,
+                exe_name,
+                class,
+                path,
+                &titlebars_removed,
+                &regex_identifiers,
+            ) {
+                d.matches_no_titlebar = Some(rule);
+                true
+            } else {
+                false
+            }
+        } else {
+            should_act_matches(
+                title,
+                exe_name,
+                class,
+                path,
+                &titlebars_removed,
+                &regex_identifiers,
+            )
+        }
+    } else {
+        false
+    };
+
+    // Slow-application compensation is only needed once when a newly-launched window first
+    // appears (Show / Uncloak / Manage / initial enumeration), never on FocusChange, TitleUpdate,
+    // Hide, MouseCapture, or MoveResize events for an already-initialized HWND.
+    let is_launch_discovery = matches!(
+        event,
+        None | Some(
+            WindowManagerEvent::Show(_, _)
+                | WindowManagerEvent::Uncloak(_, _)
+                | WindowManagerEvent::Manage(_)
+        )
+    );
+
+    let should_sleep = {
+        if is_launch_discovery && !SLOW_APP_COMPENSATED.lock().contains(&hwnd) {
+            let slow_application_identifiers = SLOW_APPLICATION_IDENTIFIERS.lock();
+            if should_act_matches(
+                title,
+                exe_name,
+                class,
+                path,
+                &slow_application_identifiers,
+                &regex_identifiers,
+            ) {
+                let mut compensated = SLOW_APP_COMPENSATED.lock();
+                if compensated.len() >= 1024 {
+                    compensated.clear();
+                }
+                compensated.insert(hwnd);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+
+    let standard_eligible = (allow_wsl2_gui || allow_titlebar_removed || has_standard_frame)
+        && !ex_style.contains(ExtendedWindowStyle::DLGMODALFRAME)
+        // Get a lot of dupe events coming through that make the redrawing go crazy
+        // on FocusChange events if I don't filter out this one. But, if we are
+        // allowing a specific layered window on the whitelist (like Steam), it should
+        // pass this check
+        && (allow_layered || !is_layered);
+
+    let managed_override = managed_override.unwrap_or_else(|| {
+        if standard_eligible {
+            false
+        } else {
+            let manage_identifiers = MANAGE_IDENTIFIERS.lock();
+            should_act_matches(
+                title,
+                exe_name,
+                class,
+                path,
+                &manage_identifiers,
+                &regex_identifiers,
+            )
+        }
+    });
+
     drop(ignore_identifiers);
     drop(regex_identifiers);
 
@@ -1161,15 +1362,7 @@ fn window_is_eligible(
         ));
     }
 
-    if (allow_wsl2_gui || allow_titlebar_removed || style.contains(WindowStyle::CAPTION) && ex_style.contains(ExtendedWindowStyle::WINDOWEDGE))
-        && !ex_style.contains(ExtendedWindowStyle::DLGMODALFRAME)
-        // Get a lot of dupe events coming through that make the redrawing go crazy
-        // on FocusChange events if I don't filter out this one. But, if we are
-        // allowing a specific layered window on the whitelist (like Steam), it should
-        // pass this check
-        && (allow_layered || !ex_style.contains(ExtendedWindowStyle::LAYERED))
-        || managed_override
-    {
+    if standard_eligible || managed_override {
         return true;
     } else if let Some(event) = event {
         tracing::debug!(
@@ -1181,6 +1374,25 @@ fn window_is_eligible(
     }
 
     false
+}
+
+/// Zero-clone hot-path matcher returning whether any rule in `identifiers` matches.
+pub fn should_act_matches(
+    title: &str,
+    exe_name: &str,
+    class: &str,
+    path: &str,
+    identifiers: &[MatchingRule],
+    regex_identifiers: &HashMap<String, Regex>,
+) -> bool {
+    identifiers.iter().any(|rule| match rule {
+        MatchingRule::Simple(identifier) => {
+            should_act_individual(title, exe_name, class, path, identifier, regex_identifiers)
+        }
+        MatchingRule::Composite(identifiers) => identifiers.iter().all(|identifier| {
+            should_act_individual(title, exe_name, class, path, identifier, regex_identifiers)
+        }),
+    })
 }
 
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
@@ -1599,5 +1811,50 @@ mod tests {
         }
         evict_meta_cache(999_001);
         assert!(!WINDOW_META_CACHE.lock().contains_key(&(999_001, 42)));
+    }
+
+    #[test]
+    fn slow_app_compensation_skips_focus_change_and_evicts_on_destroy() {
+        use crate::winevent::WinEvent;
+        use std::time::Instant;
+
+        let hwnd = 0x7F00_0042isize;
+        let style = WindowStyle::CAPTION | WindowStyle::VISIBLE;
+        let ex_style = ExtendedWindowStyle::WINDOWEDGE;
+        let title = String::from("Mozilla Firefox");
+        let exe = String::from("firefox.exe");
+        let cls = String::from("MozillaWindowClass");
+        let path = r"C:\Program Files\Mozilla Firefox\firefox.exe";
+        let ev = Some(WindowManagerEvent::FocusChange(
+            WinEvent::SystemForeground,
+            Window::from(hwnd),
+        ));
+
+        let mut matched_ignore = false;
+        let t0 = Instant::now();
+        let eligible = window_is_eligible_inner(
+            hwnd,
+            &title,
+            &exe,
+            &cls,
+            path,
+            &style,
+            &ex_style,
+            ev,
+            None,
+            &mut matched_ignore,
+        );
+        let elapsed = t0.elapsed();
+
+        assert!(eligible);
+        assert!(
+            elapsed < Duration::from_millis(15),
+            "FocusChange on slow app must not block for slow-app sleep, took {elapsed:?}"
+        );
+        assert!(!SLOW_APP_COMPENSATED.lock().contains(&hwnd));
+
+        SLOW_APP_COMPENSATED.lock().insert(hwnd);
+        evict_meta_cache(hwnd);
+        assert!(!SLOW_APP_COMPENSATED.lock().contains(&hwnd));
     }
 }

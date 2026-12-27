@@ -22,7 +22,6 @@ use crossbeam_utils::atomic::AtomicConsume;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
-use std::time::Duration;
 use windows::Win32::Foundation::COLORREF;
 use windows::Win32::Foundation::HINSTANCE;
 use windows::Win32::Foundation::HWND;
@@ -137,15 +136,13 @@ impl Stackbar {
                 let mut msg: MSG = MSG::default();
 
                 loop {
-                    if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
                         tracing::debug!("stackbar window event processing thread shutdown");
                         break;
                     };
                     // TODO: error handling
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
-
-                    std::thread::sleep(Duration::from_millis(10))
                 }
             }
 

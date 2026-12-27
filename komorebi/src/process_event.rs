@@ -28,7 +28,6 @@ use crate::splash::mdm_enrollment;
 use crate::stackbar_manager;
 use crate::state::State;
 use crate::transparency_manager;
-use crate::window::RuleDebug;
 use crate::window::should_act;
 use crate::window_manager::WindowManager;
 use crate::window_manager_event::WindowManagerEvent;
@@ -153,48 +152,48 @@ impl WindowManager {
                 .remove(&window.hwnd);
         }
 
-        let mut rule_debug = RuleDebug::default();
-
-        let should_manage = event.window().should_manage(Some(event), &mut rule_debug)?;
+        let mut ignored = false;
+        let should_manage = event
+            .window()
+            .should_manage_for_event(event, &mut ignored)?;
 
         // All event handlers below this point should only be processed if the event is
         // related to a window that should be managed by the WindowManager.
         if !should_manage {
             let mut transparency_override = false;
+            let event_hwnd = event.window().hwnd;
 
-            if transparency_manager::TRANSPARENCY_ENABLED.load_consume() {
-                for m in self.monitors() {
-                    for w in m.workspaces() {
-                        let event_hwnd = event.window().hwnd;
+            if transparency_manager::TRANSPARENCY_ENABLED.load_consume()
+                && let Some(&(m_idx, w_idx)) = self.known_hwnds.get(&event_hwnd)
+                && let Some(w) = self
+                    .monitors()
+                    .get(m_idx)
+                    .and_then(|m| m.workspaces().get(w_idx))
+            {
+                let is_visible = w
+                    .visible_windows()
+                    .iter()
+                    .flatten()
+                    .any(|win| win.hwnd == event_hwnd);
+                let contains_managed_window = w.contains_managed_window(event_hwnd);
 
-                        let visible_hwnds = w
-                            .visible_windows()
-                            .iter()
-                            .flatten()
-                            .map(|w| w.hwnd)
-                            .collect::<Vec<_>>();
+                // this is for an old stackbar clicking fix
+                if contains_managed_window && !is_visible {
+                    transparency_override = true;
+                }
 
-                        let contains_managed_window = w.contains_managed_window(event_hwnd);
-
-                        // this is for an old stackbar clicking fix
-                        if contains_managed_window && !visible_hwnds.contains(&event_hwnd) {
-                            transparency_override = true;
-                        }
-
-                        // but we always want to handle a minimize event when transparency overrides
-                        // are applied
-                        if !transparency_override
-                            && contains_managed_window
-                            && matches!(event, WindowManagerEvent::Minimize(_, _))
-                        {
-                            transparency_override = true;
-                        }
-                    }
+                // but we always want to handle a minimize event when transparency overrides
+                // are applied
+                if !transparency_override
+                    && contains_managed_window
+                    && matches!(event, WindowManagerEvent::Minimize(_, _))
+                {
+                    transparency_override = true;
                 }
             }
 
             if !transparency_override {
-                if rule_debug.matches_ignore_identifier.is_some() {
+                if ignored {
                     border_manager::send_notification(Option::from(event.hwnd()));
                 }
 
@@ -265,6 +264,12 @@ impl WindowManager {
             }
         }
 
+        if matches!(event, WindowManagerEvent::MouseCapture(..)) {
+            self.update_known_hwnds();
+            tracing::trace!("skipping workspace-rule sweep on mouse capture event");
+            return Ok(());
+        }
+
         #[allow(clippy::useless_asref)]
         // We don't have From implemented for &mut WindowManager
         let initial_state = crate::has_filtered_subscribers().then(|| State::from(self.as_ref()));
@@ -300,14 +305,16 @@ impl WindowManager {
             _ => {}
         }
 
-        self.enforce_workspace_rules()?;
+        let should_enforce_rules = matches!(
+            event,
+            WindowManagerEvent::Show(_, _)
+                | WindowManagerEvent::Uncloak(_, _)
+                | WindowManagerEvent::Manage(_)
+        ) || (matches!(event, WindowManagerEvent::TitleUpdate(_, _))
+            && crate::window_manager::has_title_workspace_rule());
 
-        if matches!(event, WindowManagerEvent::MouseCapture(..)) {
-            self.update_known_hwnds();
-            tracing::trace!(
-                "only reaping orphans and enforcing workspace rules for mouse capture event"
-            );
-            return Ok(());
+        if should_enforce_rules {
+            self.enforce_workspace_rules()?;
         }
 
         match event {

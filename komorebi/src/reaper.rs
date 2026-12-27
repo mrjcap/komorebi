@@ -302,27 +302,30 @@ fn collect_and_send_orphans(
     tx: &Sender<ReaperNotification>,
     hiding_behaviour: HidingBehaviour,
 ) -> color_eyre::Result<()> {
-    let orphan_hwnds = {
-        let mut cache = cache_lock.lock();
-        let mut orphan_hwnds = HashMap::new();
-
-        for (hwnd, (m_idx, w_idx)) in cache.iter() {
-            let window = Window::from(*hwnd);
-
-            if is_orphan_window(window, hiding_behaviour) {
-                orphan_hwnds.insert(window.hwnd, (*m_idx, *w_idx));
-            }
+    // Snapshot cached entries under a brief lock, then run `IsWindow` / `IsWindowVisible`
+    // syscalls WITHOUT holding `HWNDS_CACHE.lock()` so `win_event_hook` never contends on it.
+    let snapshot: Vec<(isize, (usize, usize))> = {
+        let cache = cache_lock.lock();
+        if cache.is_empty() {
+            return Ok(());
         }
+        cache.iter().map(|(&h, &loc)| (h, loc)).collect()
+    };
 
-        if !orphan_hwnds.is_empty() {
-            // Update reaper cache before dropping the lock
+    let mut orphan_hwnds = HashMap::new();
+    for (hwnd, (m_idx, w_idx)) in snapshot {
+        let window = Window::from(hwnd);
+        if is_orphan_window(window, hiding_behaviour) {
+            orphan_hwnds.insert(window.hwnd, (m_idx, w_idx));
+        }
+    }
+
+    if !orphan_hwnds.is_empty() {
+        {
+            let mut cache = cache_lock.lock();
             cache.retain(|h, _| !orphan_hwnds.contains_key(h));
         }
 
-        orphan_hwnds
-    };
-
-    if !orphan_hwnds.is_empty() {
         // Send handles to remove after releasing HWNDS_CACHE.lock() to prevent
         // a 3-way lock/channel deadlock with WindowManager::update_known_hwnds()
         tx.send(ReaperNotification(orphan_hwnds))?;

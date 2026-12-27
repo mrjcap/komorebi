@@ -75,12 +75,14 @@ impl AnimationManager {
         if should_remove {
             self.animations.remove(animation_key);
         }
+        super::ANIMATION_CONDVAR.notify_all();
     }
 
     pub fn cancel(&mut self, animation_key: &str) {
         if let Some(animation_state) = self.animations.get_mut(animation_key) {
             animation_state.in_progress = false;
         }
+        super::ANIMATION_CONDVAR.notify_all();
     }
 
     pub fn start(&mut self, animation_key: &str) {
@@ -107,12 +109,14 @@ impl AnimationManager {
                 self.animations.remove(animation_key);
             }
         }
+        super::ANIMATION_CONDVAR.notify_all();
     }
 
     pub fn count_in_progress(&self, animation_key_prefix: AnimationPrefix) -> usize {
+        let prefix = animation_key_prefix.to_string();
         self.animations
             .keys()
-            .filter(|key| key.starts_with(animation_key_prefix.to_string().as_str()))
+            .filter(|key| key.starts_with(prefix.as_str()))
             .count()
     }
 

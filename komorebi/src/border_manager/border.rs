@@ -180,11 +180,16 @@ fn apply_tracked_rect(border: &Border, rect: Rect) {
         return;
     };
 
+    let target_size = (rect.right.max(0) as u32, rect.bottom.max(0) as u32);
+    let needs_resize = rs.target_size != target_size;
+
     unsafe {
-        let _ = render_target.Resize(&D2D_SIZE_U {
-            width: rect.right as u32,
-            height: rect.bottom as u32,
-        });
+        if needs_resize {
+            let _ = render_target.Resize(&D2D_SIZE_U {
+                width: target_size.0,
+                height: target_size.1,
+            });
+        }
 
         render_target.BeginDraw();
         render_target.Clear(None);
@@ -202,6 +207,7 @@ fn apply_tracked_rect(border: &Border, rect: Rect) {
         let _ = render_target.EndDraw(None, None);
     }
 
+    rs.target_size = target_size;
     rs.rendered_rect = rect;
 }
 
@@ -230,6 +236,9 @@ struct BorderRenderState {
     /// The rect that the border was last drawn around: nothing is drawn again for a window that
     /// is where it was drawn, whatever `window_rect` says
     rendered_rect: Rect,
+    /// Last pixel size passed to `ID2D1HwndRenderTarget::Resize` so pure moves and color changes
+    /// avoid reallocating the DXGI swap-chain backbuffer.
+    target_size: (u32, u32),
     style: BorderStyle,
     width: i32,
     offset: i32,
@@ -305,6 +314,7 @@ impl From<isize> for Border {
             render_state: Mutex::new(BorderRenderState {
                 render_target: None,
                 rendered_rect: Rect::default(),
+                target_size: (0, 0),
                 style: STYLE.load(),
                 width: BORDER_WIDTH.load(Ordering::Relaxed),
                 offset: BORDER_OFFSET.load(Ordering::Relaxed),
@@ -394,6 +404,7 @@ impl Border {
                 render_state: Mutex::new(BorderRenderState {
                     render_target: None,
                     rendered_rect: Rect::default(),
+                    target_size: (0, 0),
                     style: STYLE.load(),
                     width: BORDER_WIDTH.load(Ordering::Relaxed),
                     offset: BORDER_OFFSET.load(Ordering::Relaxed),
@@ -491,6 +502,41 @@ impl Border {
     }
 
     pub fn update_brushes(&self) -> color_eyre::Result<()> {
+        let kinds = [
+            WindowKind::Single,
+            WindowKind::Stack,
+            WindowKind::Monocle,
+            WindowKind::Unfocused,
+            WindowKind::Floating,
+            WindowKind::UnfocusedLocked,
+        ];
+
+        // Fast path: reuse existing D2D render target and update solid brush colors in-place
+        // instead of recreating the DXGI swap-chain target on ForceUpdate/config tweaks.
+        {
+            let mut rs = self.render_state.lock();
+            if rs.render_target.is_some() && rs.brushes.len() == kinds.len() {
+                for window_kind in kinds {
+                    let color = window_kind_colour(window_kind);
+                    let color = D2D1_COLOR_F {
+                        r: ((color & 0xFF) as f32) / 255.0,
+                        g: (((color >> 8) & 0xFF) as f32) / 255.0,
+                        b: (((color >> 16) & 0xFF) as f32) / 255.0,
+                        a: 1.0,
+                    };
+                    if let Some(brush) = rs.brushes.get(&window_kind) {
+                        unsafe {
+                            brush.SetColor(&color);
+                        }
+                    }
+                }
+                let radius = 8.0 + rs.width as f32 / 2.0;
+                rs.rounded_rect.radiusX = radius;
+                rs.rounded_rect.radiusY = radius;
+                return Ok(());
+            }
+        }
+
         let hwnd_render_target_properties = D2D1_HWND_RENDER_TARGET_PROPERTIES {
             hwnd: HWND(windows_api::as_ptr!(self.raw_hwnd())),
             pixelSize: Default::default(),
@@ -516,14 +562,7 @@ impl Border {
                 let mut rs = self.render_state.lock();
                 rs.brush_properties = *BRUSH_PROPERTIES.deref();
                 let brush_properties = rs.brush_properties;
-                for window_kind in [
-                    WindowKind::Single,
-                    WindowKind::Stack,
-                    WindowKind::Monocle,
-                    WindowKind::Unfocused,
-                    WindowKind::Floating,
-                    WindowKind::UnfocusedLocked,
-                ] {
+                for window_kind in kinds {
                     let color = window_kind_colour(window_kind);
                     let color = D2D1_COLOR_F {
                         r: ((color & 0xFF) as f32) / 255.0,
@@ -542,6 +581,7 @@ impl Border {
                 render_target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
                 rs.render_target = Some(RenderTarget(render_target));
+                rs.target_size = (0, 0);
 
                 rs.rounded_rect = {
                     let radius = 8.0 + rs.width as f32 / 2.0;
@@ -559,11 +599,10 @@ impl Border {
     }
 
     pub fn destroy(&self) -> color_eyre::Result<()> {
-        // signal that we're destroying - prevents new render operations from starting
+        // signal that we're destroying - prevents new render operations from starting;
+        // PostMessageW(WM_CLOSE) is FIFO-ordered behind any in-flight WndProc paint on this HWND's
+        // message-loop thread, so no blocking sleep is needed here.
         self.is_destroying.store(true, Ordering::Release);
-
-        // small delay to allow in-flight render operations to complete
-        std::thread::sleep(std::time::Duration::from_millis(10));
 
         // WM_DESTROY will clear GWLP_USERDATA and drop the render target before D2D
         // frees its internal HwndPresenter during WM_NCDESTROY
@@ -716,14 +755,17 @@ impl Border {
                 }
                 WM_PAINT => {
                     tracing::trace!("border {}: WM_PAINT", window.0 as isize);
-                    if let Err(error) = WindowsApi::window_rect(window.0 as isize) {
-                        tracing::trace!(
-                            "border {}: not painted, its own rect cannot be read: {error}",
-                            window.0 as isize
-                        );
-                    }
-
-                    if let Ok(rect) = WindowsApi::window_rect(window.0 as isize) {
+                    let rect = match WindowsApi::window_rect(window.0 as isize) {
+                        Ok(rect) => rect,
+                        Err(error) => {
+                            tracing::trace!(
+                                "border {}: not painted, its own rect cannot be read: {error}",
+                                window.0 as isize
+                            );
+                            return LRESULT(0);
+                        }
+                    };
+                    {
                         let border_pointer: *const Border =
                             GetWindowLongPtrW(window, GWLP_USERDATA) as _;
 
@@ -807,13 +849,17 @@ impl Border {
                                 );
                             }
 
+                            let target_size = (rect.right.max(0) as u32, rect.bottom.max(0) as u32);
+                            let needs_resize = rs.target_size != target_size;
                             if let (Some(render_target), Some(brush)) =
                                 (rs.render_target.as_ref(), rs.brushes.get(&window_kind))
                             {
-                                let _ = render_target.Resize(&D2D_SIZE_U {
-                                    width: rect.right as u32,
-                                    height: rect.bottom as u32,
-                                });
+                                if needs_resize {
+                                    let _ = render_target.Resize(&D2D_SIZE_U {
+                                        width: target_size.0,
+                                        height: target_size.1,
+                                    });
+                                }
 
                                 tracing::trace!(
                                     "border {}: painting {window_kind:?}",
@@ -843,6 +889,7 @@ impl Border {
                                 }
 
                                 let _ = render_target.EndDraw(None, None);
+                                rs.target_size = target_size;
                             }
                         }
                     }

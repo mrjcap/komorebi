@@ -138,6 +138,19 @@ impl EnforceWorkspaceRuleOp {
 /// Exhaustively merges a restored `komorebi.state.json` workspace with the freshly loaded
 /// static-config workspace. Destructuring without `..` turns forgotten `#[serde(skip)]` or
 /// `State::from`-stripped fields into compile-time errors.
+fn matching_rule_uses_identifier(rule: &MatchingRule, kind: crate::ApplicationIdentifier) -> bool {
+    match rule {
+        MatchingRule::Simple(r) => r.kind == kind,
+        MatchingRule::Composite(rs) => rs.iter().any(|r| r.kind == kind),
+    }
+}
+
+pub fn has_title_workspace_rule() -> bool {
+    WORKSPACE_MATCHING_RULES.lock().iter().any(|rule| {
+        matching_rule_uses_identifier(&rule.matching_rule, crate::ApplicationIdentifier::Title)
+    })
+}
+
 fn merge_restored_workspace(current: Workspace, restored: Workspace) -> Workspace {
     let Workspace {
         // Config-owned / non-serialized fields preserved from StaticConfig::postload
@@ -636,6 +649,15 @@ impl WindowManager {
             if workspace_matching_rules.is_empty() {
                 return Ok(());
             }
+            let needs_title = workspace_matching_rules.iter().any(|rule| {
+                matching_rule_uses_identifier(
+                    &rule.matching_rule,
+                    crate::ApplicationIdentifier::Title,
+                )
+            });
+            let all_initial_only = workspace_matching_rules
+                .iter()
+                .all(|rule| rule.initial_only);
             let regex_identifiers = REGEX_IDENTIFIERS.lock();
             let mut already_moved_window_handles = self.already_moved_window_handles.lock();
             // Go through all the monitors and workspaces
@@ -643,13 +665,30 @@ impl WindowManager {
                 for (j, workspace) in monitor.workspaces().iter().enumerate() {
                     // And all the visible windows (at the top of a container)
                     for window in workspace.visible_windows().into_iter().flatten() {
-                        if let (Ok((exe_name, path)), Ok(title), Ok(class)) =
-                            (window.exe_and_path(), window.title(), window.class())
+                        if all_initial_only && already_moved_window_handles.contains(&window.hwnd) {
+                            continue;
+                        }
+                        if let (Ok((exe_name, path)), Ok(class)) =
+                            (window.exe_and_path(), window.class())
                         {
+                            let mut fetched_title: Option<String> = if needs_title {
+                                match window.title() {
+                                    Ok(t) => Some(t),
+                                    Err(_) => continue,
+                                }
+                            } else {
+                                None
+                            };
                             for rule in &*workspace_matching_rules {
+                                if rule.initial_only
+                                    && already_moved_window_handles.contains(&window.hwnd)
+                                {
+                                    continue;
+                                }
+                                let title_ref = fetched_title.as_deref().unwrap_or("");
                                 let matched = match &rule.matching_rule {
                                     MatchingRule::Simple(r) => should_act_individual(
-                                        &title,
+                                        title_ref,
                                         &exe_name,
                                         &class,
                                         &path,
@@ -658,7 +697,7 @@ impl WindowManager {
                                     ),
                                     MatchingRule::Composite(r) => r.iter().all(|identifier| {
                                         should_act_individual(
-                                            &title,
+                                            title_ref,
                                             &exe_name,
                                             &class,
                                             &path,
@@ -670,13 +709,15 @@ impl WindowManager {
 
                                 if matched {
                                     let floating = workspace.floating_windows().contains(window);
+                                    let title_str = fetched_title
+                                        .get_or_insert_with(|| window.title().unwrap_or_default());
 
                                     if rule.initial_only {
                                         if !already_moved_window_handles.contains(&window.hwnd) {
                                             already_moved_window_handles.insert(window.hwnd);
 
                                             self.add_window_handle_to_move_based_on_workspace_rule(
-                                                &title,
+                                                title_str,
                                                 window.hwnd,
                                                 i,
                                                 j,
@@ -688,7 +729,7 @@ impl WindowManager {
                                         }
                                     } else {
                                         self.add_window_handle_to_move_based_on_workspace_rule(
-                                            &title,
+                                            title_str,
                                             window.hwnd,
                                             i,
                                             j,
@@ -861,25 +902,28 @@ impl WindowManager {
     #[tracing::instrument(skip(self))]
     pub fn raise_window_at_cursor_pos(&mut self) -> eyre::Result<()> {
         let mut hwnd = None;
+        let cursor_point = WindowsApi::cursor_pos().ok().map(|p| (p.x, p.y));
 
-        let workspace = self.focused_workspace()?;
-        // first check the focused workspace
-        if let Some(container_idx) = workspace.container_idx_from_current_point()
-            && let Some(container) = workspace.containers().get(container_idx)
-            && let Some(window) = container.focused_window()
-        {
-            hwnd = Some(window.hwnd);
-        }
+        if let Some(point) = cursor_point {
+            let workspace = self.focused_workspace()?;
+            // first check the focused workspace
+            if let Some(container_idx) = workspace.container_idx_from_point(point)
+                && let Some(container) = workspace.containers().get(container_idx)
+                && let Some(window) = container.focused_window()
+            {
+                hwnd = Some(window.hwnd);
+            }
 
-        // then check all workspaces
-        if hwnd.is_none() {
-            for monitor in self.monitors() {
-                for ws in monitor.workspaces() {
-                    if let Some(container_idx) = ws.container_idx_from_current_point()
+            // then check each monitor's focused (visible) workspace
+            if hwnd.is_none() {
+                for monitor in self.monitors() {
+                    if let Some(ws) = monitor.focused_workspace()
+                        && let Some(container_idx) = ws.container_idx_from_point(point)
                         && let Some(container) = ws.containers().get(container_idx)
                         && let Some(window) = container.focused_window()
                     {
                         hwnd = Some(window.hwnd);
+                        break;
                     }
                 }
             }
@@ -889,12 +933,14 @@ impl WindowManager {
         if hwnd.is_none() {
             let cursor_pos_hwnd = WindowsApi::window_at_cursor_pos()?;
 
-            for monitor in self.monitors() {
-                for ws in monitor.workspaces() {
-                    if ws.container_for_window(cursor_pos_hwnd).is_some() {
-                        hwnd = Some(cursor_pos_hwnd);
-                    }
-                }
+            if let Some(&(m_idx, w_idx)) = self.known_hwnds.get(&cursor_pos_hwnd)
+                && let Some(ws) = self
+                    .monitors()
+                    .get(m_idx)
+                    .and_then(|m| m.workspaces().get(w_idx))
+                && ws.container_for_window(cursor_pos_hwnd).is_some()
+            {
+                hwnd = Some(cursor_pos_hwnd);
             }
         }
 

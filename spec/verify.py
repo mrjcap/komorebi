@@ -343,9 +343,13 @@ def verify_code() -> bool:
         and "drop(slow_application_identifiers)" in win or "let should_sleep = {" in win,
         "window_manager_event.rs must lock REGEX_IDENTIFIERS before OBJECT_NAME_CHANGE_ON_LAUNCH and window.rs must drop locks before sleep",
     ))
+    destroy_pos = pe.find("WindowManagerEvent::Destroy")
+    evict_pos = pe.find("evict_meta_cache")
+    should_manage_pos = pe.find("let should_manage =")
     guards.append((
         "L2: EvictBeforeShouldMgr (evict_meta_cache & live_resize cleanup run on Destroy before should_manage early return)",
-        pe.find("WindowManagerEvent::Destroy") < pe.find("let should_manage = event.window().should_manage"),
+        0 <= destroy_pos < evict_pos < should_manage_pos
+        and "should_manage" in pe[should_manage_pos : should_manage_pos + 120],
         "process_event.rs must clean up Destroy metadata/live_resize before should_manage() early return",
     ))
     guards.append((

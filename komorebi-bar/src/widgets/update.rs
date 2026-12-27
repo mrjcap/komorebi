@@ -11,6 +11,8 @@ use eframe::egui::text::LayoutJob;
 use serde::Deserialize;
 use serde::Serialize;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -27,13 +29,14 @@ pub struct UpdateConfig {
     pub label_prefix: Option<LabelPrefix>,
 }
 
-impl From<UpdateConfig> for Update {
-    fn from(value: UpdateConfig) -> Self {
-        let data_refresh_interval = value.data_refresh_interval.unwrap_or(12);
-
-        let mut latest_version = String::new();
-
-        let client = reqwest::blocking::Client::new();
+fn spawn_latest_release_fetch(slot: Arc<Mutex<String>>) {
+    std::thread::spawn(move || {
+        let Ok(client) = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+        else {
+            return;
+        };
         if let Ok(response) = client
             .get("https://api.github.com/repos/LGUG2Z/komorebi/releases/latest")
             .header("User-Agent", "komorebi-bar-version-checker")
@@ -47,9 +50,22 @@ impl From<UpdateConfig> for Update {
             if let Ok(release) =
                 serde_json::from_str::<Release>(&response.text().unwrap_or_default())
             {
-                let trimmed = release.tag_name.trim_start_matches("v");
-                latest_version = trimmed.to_string();
+                let trimmed = release.tag_name.trim_start_matches('v').to_string();
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = trimmed;
+                }
             }
+        }
+    });
+}
+
+impl From<UpdateConfig> for Update {
+    fn from(value: UpdateConfig) -> Self {
+        let data_refresh_interval = value.data_refresh_interval.unwrap_or(12);
+        let latest_version = Arc::new(Mutex::new(String::new()));
+
+        if value.enable {
+            spawn_latest_release_fetch(Arc::clone(&latest_version));
         }
 
         Self {
@@ -58,9 +74,7 @@ impl From<UpdateConfig> for Update {
             installed_version: env!("CARGO_PKG_VERSION").to_string(),
             latest_version,
             label_prefix: value.label_prefix.unwrap_or(LabelPrefix::IconAndText),
-            last_updated: Instant::now()
-                .checked_sub(Duration::from_secs(data_refresh_interval))
-                .unwrap(),
+            last_updated: Instant::now(),
         }
     }
 }
@@ -69,7 +83,7 @@ pub struct Update {
     pub enable: bool,
     data_refresh_interval: u64,
     installed_version: String,
-    latest_version: String,
+    latest_version: Arc<Mutex<String>>,
     label_prefix: LabelPrefix,
     last_updated: Instant,
 }
@@ -77,33 +91,22 @@ pub struct Update {
 impl Update {
     fn output(&mut self) -> String {
         let now = Instant::now();
-        if now.duration_since(self.last_updated)
-            > Duration::from_secs((self.data_refresh_interval * 60) * 60)
+        if self.enable
+            && now.duration_since(self.last_updated)
+                > Duration::from_secs((self.data_refresh_interval * 60) * 60)
         {
-            let client = reqwest::blocking::Client::new();
-            if let Ok(response) = client
-                .get("https://api.github.com/repos/LGUG2Z/komorebi/releases/latest")
-                .header("User-Agent", "komorebi-bar-version-checker")
-                .send()
-            {
-                #[derive(Deserialize)]
-                struct Release {
-                    tag_name: String,
-                }
-
-                if let Ok(release) =
-                    serde_json::from_str::<Release>(&response.text().unwrap_or_default())
-                {
-                    let trimmed = release.tag_name.trim_start_matches("v");
-                    self.latest_version = trimmed.to_string();
-                }
-            }
-
             self.last_updated = now;
+            spawn_latest_release_fetch(Arc::clone(&self.latest_version));
         }
 
-        if self.latest_version > self.installed_version {
-            format!("Update available! v{}", self.latest_version)
+        let latest = self
+            .latest_version
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+
+        if latest > self.installed_version {
+            format!("Update available! v{latest}")
         } else {
             String::new()
         }
@@ -142,14 +145,20 @@ impl BarWidget for Update {
                     if SelectableFrame::new(false)
                         .show(ui, |ui| ui.add(Label::new(layout_job).selectable(false)))
                         .clicked()
-                        && let Err(error) = Command::new("explorer.exe")
+                    {
+                        let latest = self
+                            .latest_version
+                            .lock()
+                            .map(|g| g.clone())
+                            .unwrap_or_default();
+                        if let Err(error) = Command::new("explorer.exe")
                             .args([format!(
-                                "https://github.com/LGUG2Z/komorebi/releases/v{}",
-                                self.latest_version
+                                "https://github.com/LGUG2Z/komorebi/releases/v{latest}"
                             )])
                             .spawn()
-                    {
-                        eprintln!("{error}")
+                        {
+                            eprintln!("{error}")
+                        }
                     }
                 });
             }

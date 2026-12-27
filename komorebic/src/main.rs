@@ -2060,7 +2060,10 @@ fn run_cli() -> eyre::Result<()> {
                 );
             }
 
-            let client = reqwest::blocking::Client::new();
+            let client = reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(2))
+                .build()
+                .unwrap_or_else(|_| reqwest::blocking::Client::new());
 
             if let Ok(response) = client
                 .get("https://api.github.com/repos/LGUG2Z/komorebi/releases/latest")
@@ -2519,8 +2522,9 @@ fn run_cli() -> eyre::Result<()> {
                 format!("Start-Process '{exec}' -ArgumentList {argument_list} -WindowStyle hidden",)
             };
 
-            let mut system = sysinfo::System::new_all();
-            system.refresh_processes(ProcessesToUpdate::All, true);
+            let mut system = sysinfo::System::new();
+            let refresh_kind = sysinfo::ProcessRefreshKind::nothing();
+            system.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh_kind);
 
             let mut attempts = 0;
             let mut running = system
@@ -2539,20 +2543,24 @@ fn run_cli() -> eyre::Result<()> {
                 }
 
                 print!("Waiting for komorebi.exe to start...");
-                std::thread::sleep(Duration::from_secs(3));
-
-                system.refresh_processes(ProcessesToUpdate::All, true);
-
-                if system
-                    .processes_by_name("komorebi.exe".as_ref())
-                    .next()
-                    .is_some()
-                {
-                    println!("Started!");
-                    running = true;
-                } else {
-                    println!("komorebi.exe did not start... Trying again");
-                    attempts += 1;
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                loop {
+                    system.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh_kind);
+                    if system
+                        .processes_by_name("komorebi.exe".as_ref())
+                        .next()
+                        .is_some()
+                    {
+                        println!("Started!");
+                        running = true;
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        println!("komorebi.exe did not start... Trying again");
+                        attempts += 1;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
                 }
             }
 
@@ -2724,7 +2732,10 @@ if (!(Get-Process masir -ErrorAction SilentlyContinue))
                 println!("{stdout}");
             }
 
-            let client = reqwest::blocking::Client::new();
+            let client = reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(2))
+                .build()
+                .unwrap_or_else(|_| reqwest::blocking::Client::new());
 
             if let Ok(response) = client
                 .get("https://api.github.com/repos/LGUG2Z/komorebi/releases/latest")
@@ -2833,10 +2844,25 @@ if (Get-Command Get-CimInstance -ErrorAction SilentlyContinue) {
             } else {
                 send_message(&SocketMessage::Stop)?;
             }
-            let mut system = sysinfo::System::new_all();
-            system.refresh_processes(ProcessesToUpdate::All, true);
+            let mut system = sysinfo::System::new();
+            let refresh_kind = sysinfo::ProcessRefreshKind::nothing();
+            let stop_deadline = std::time::Instant::now() + Duration::from_millis(500);
+            let still_running = loop {
+                system.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh_kind);
+                if system
+                    .processes_by_name("komorebi.exe".as_ref())
+                    .next()
+                    .is_none()
+                {
+                    break false;
+                }
+                if std::time::Instant::now() >= stop_deadline {
+                    break true;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            };
 
-            if system.processes_by_name("komorebi.exe".as_ref()).count() >= 1 {
+            if still_running {
                 println!("komorebi is still running, attempting to force-quit");
 
                 let script = r"

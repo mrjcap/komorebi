@@ -365,9 +365,14 @@ fn main() -> color_eyre::Result<()> {
                             if matches!(reader.read_to_end(&mut buffer), Ok(0)) {
                                 tracing::info!("disconnected from komorebi");
 
-                                // keep trying to reconnect to komorebi
+                                // keep trying to reconnect to komorebi, preserving state-change filtering
                                 while komorebi_client::send_message(
-                                    &SocketMessage::AddSubscriberSocket(subscriber_name.clone()),
+                                    &SocketMessage::AddSubscriberSocketWithOptions(
+                                        subscriber_name.clone(),
+                                        SubscribeOptions {
+                                            filter_state_changes: true,
+                                        },
+                                    ),
                                 )
                                     .is_err()
                                 {

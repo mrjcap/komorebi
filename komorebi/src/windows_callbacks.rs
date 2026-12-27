@@ -176,19 +176,16 @@ pub extern "system" fn win_event_hook(
     if matches!(
         winevent,
         WinEvent::ObjectLocationChange | WinEvent::ObjectDestroy
-    ) && !has_filtered_style(hwnd)
+    ) && let Some(border_info) = border_manager::window_border(hwnd.0 as isize)
+        && !has_filtered_style(hwnd)
     {
-        let border_info = border_manager::window_border(hwnd.0 as isize);
-
-        if let Some(border_info) = border_info {
-            unsafe {
-                let _ = SendNotifyMessageW(
-                    border_info.hwnd(),
-                    event,
-                    WPARAM(0),
-                    LPARAM(hwnd.0 as isize),
-                );
-            }
+        unsafe {
+            let _ = SendNotifyMessageW(
+                border_info.hwnd(),
+                event,
+                WPARAM(0),
+                LPARAM(hwnd.0 as isize),
+            );
         }
     }
 

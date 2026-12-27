@@ -1319,6 +1319,20 @@ impl<K: Clone + Eq> ScrollingSpace<K> {
     /// host changed in a way that the model would not have is made sense of, with the list the
     /// one that is right.
     pub fn reconcile(&mut self, ids: &[K], focused: Option<&K>) {
+        // O(N) zero-allocation fast path: if `ids` already matches the strip's exact reading order
+        // (and therefore contains no duplicates, since strip tiles are unique), skip all O(N^2)
+        // reconciliation work and only update focus if requested.
+        let mut existing = self
+            .columns
+            .iter()
+            .flat_map(|column| std::iter::once(&column.id).chain(column.rest.iter()));
+        if ids.iter().all(|id| existing.next() == Some(id)) && existing.next().is_none() {
+            if let Some(focused) = focused {
+                self.focus(focused);
+            }
+            return;
+        }
+
         let mut wanted: Vec<&K> = Vec::with_capacity(ids.len());
         for id in ids {
             if !wanted.contains(&id) {

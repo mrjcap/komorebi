@@ -1189,110 +1189,96 @@ fn recursive_fibonacci(
     column_split_ratio: f32,
     row_split_ratio: f32,
 ) -> Vec<Rect> {
-    let mut a = *area;
+    let mut res = Vec::with_capacity(count);
+    let mut cur_idx = idx;
+    let mut remaining = count;
+    let mut cur_area = *area;
 
-    let resized = if let Some(Some(r)) = resize_adjustments.get(idx) {
-        a.left += r.left;
-        a.top += r.top;
-        a.right += r.right;
-        a.bottom += r.bottom;
-        a
-    } else {
-        *area
-    };
-
-    #[allow(clippy::cast_possible_truncation)]
-    let primary_resized_width = (resized.right as f32 * column_split_ratio) as i32;
-    #[allow(clippy::cast_possible_truncation)]
-    let primary_resized_height = (resized.bottom as f32 * row_split_ratio) as i32;
-
-    let (main_x, alt_x, alt_y, main_y);
-
-    if let Some(flip) = layout_flip {
-        match flip {
-            Axis::Horizontal => {
-                main_x = resized.left + (area.right - primary_resized_width);
-                alt_x = resized.left;
-
-                alt_y = resized.top + primary_resized_height;
-                main_y = resized.top;
+    while remaining > 0 {
+        let resized = if let Some(Some(r)) = resize_adjustments.get(cur_idx) {
+            Rect {
+                left: cur_area.left + r.left,
+                top: cur_area.top + r.top,
+                right: cur_area.right + r.right,
+                bottom: cur_area.bottom + r.bottom,
             }
-            Axis::Vertical => {
-                main_y = resized.top + (area.bottom - primary_resized_height);
-                alt_y = resized.top;
+        } else {
+            cur_area
+        };
 
-                main_x = resized.left;
-                alt_x = resized.left + primary_resized_width;
-            }
-            Axis::HorizontalAndVertical => {
-                main_x = resized.left + (area.right - primary_resized_width);
-                alt_x = resized.left;
-                main_y = resized.top + (area.bottom - primary_resized_height);
-                alt_y = resized.top;
-            }
+        if remaining == 1 {
+            res.push(resized);
+            break;
         }
-    } else {
-        main_x = resized.left;
-        alt_x = resized.left + primary_resized_width;
-        main_y = resized.top;
-        alt_y = resized.top + primary_resized_height;
+
+        #[allow(clippy::cast_possible_truncation)]
+        let primary_resized_width = (resized.right as f32 * column_split_ratio) as i32;
+        #[allow(clippy::cast_possible_truncation)]
+        let primary_resized_height = (resized.bottom as f32 * row_split_ratio) as i32;
+
+        let (main_x, alt_x, alt_y, main_y) = if let Some(flip) = layout_flip {
+            match flip {
+                Axis::Horizontal => (
+                    resized.left + (cur_area.right - primary_resized_width),
+                    resized.left,
+                    resized.top + primary_resized_height,
+                    resized.top,
+                ),
+                Axis::Vertical => (
+                    resized.left,
+                    resized.left + primary_resized_width,
+                    resized.top,
+                    resized.top + (cur_area.bottom - primary_resized_height),
+                ),
+                Axis::HorizontalAndVertical => (
+                    resized.left + (cur_area.right - primary_resized_width),
+                    resized.left,
+                    resized.top,
+                    resized.top + (cur_area.bottom - primary_resized_height),
+                ),
+            }
+        } else {
+            (
+                resized.left,
+                resized.left + primary_resized_width,
+                resized.top + primary_resized_height,
+                resized.top,
+            )
+        };
+
+        if !cur_idx.is_multiple_of(2) {
+            res.push(Rect {
+                left: resized.left,
+                top: main_y,
+                right: resized.right,
+                bottom: primary_resized_height,
+            });
+            cur_area = Rect {
+                left: cur_area.left,
+                top: alt_y,
+                right: cur_area.right,
+                bottom: cur_area.bottom - primary_resized_height,
+            };
+        } else {
+            res.push(Rect {
+                left: main_x,
+                top: resized.top,
+                right: primary_resized_width,
+                bottom: resized.bottom,
+            });
+            cur_area = Rect {
+                left: alt_x,
+                top: cur_area.top,
+                right: cur_area.right - primary_resized_width,
+                bottom: cur_area.bottom,
+            };
+        }
+
+        cur_idx += 1;
+        remaining -= 1;
     }
 
-    #[allow(clippy::if_not_else)]
-    if count == 0 {
-        vec![]
-    } else if count == 1 {
-        vec![Rect {
-            left: resized.left,
-            top: resized.top,
-            right: resized.right,
-            bottom: resized.bottom,
-        }]
-    } else if !idx.is_multiple_of(2) {
-        let mut res = vec![Rect {
-            left: resized.left,
-            top: main_y,
-            right: resized.right,
-            bottom: primary_resized_height,
-        }];
-        res.append(&mut recursive_fibonacci(
-            idx + 1,
-            count - 1,
-            &Rect {
-                left: area.left,
-                top: alt_y,
-                right: area.right,
-                bottom: area.bottom - primary_resized_height,
-            },
-            layout_flip,
-            resize_adjustments,
-            column_split_ratio,
-            row_split_ratio,
-        ));
-        res
-    } else {
-        let mut res = vec![Rect {
-            left: main_x,
-            top: resized.top,
-            right: primary_resized_width,
-            bottom: resized.bottom,
-        }];
-        res.append(&mut recursive_fibonacci(
-            idx + 1,
-            count - 1,
-            &Rect {
-                left: alt_x,
-                top: area.top,
-                right: area.right - primary_resized_width,
-                bottom: area.bottom,
-            },
-            layout_flip,
-            resize_adjustments,
-            column_split_ratio,
-            row_split_ratio,
-        ));
-        res
-    }
+    res
 }
 
 fn calculate_columns_adjustment(resize_dimensions: &[Option<Rect>]) -> Vec<Rect> {
@@ -1355,20 +1341,18 @@ fn calculate_vertical_stack_adjustment(resize_dimensions: &[Option<Rect>]) -> Ve
             let (master, stack) = result.split_at_mut(1);
             let primary = &mut master[0];
 
+            let mut shared_stack_left_delta = 0;
+
             if let Some(resize) = resize_dimensions[0] {
                 resize_right(primary, resize.right);
-                for s in &mut *stack {
-                    resize_left(s, resize.right);
-                }
+                shared_stack_left_delta += resize.right / 2;
             }
 
-            // Handle stack on the right
+            // Handle stack on the right in O(N) by accumulating shared edge delta once
             for (i, rect) in resize_dimensions[1..].iter().enumerate() {
                 if let Some(rect) = rect {
                     resize_right(primary, rect.left);
-                    stack
-                        .iter_mut()
-                        .for_each(|vertical_element| resize_left(vertical_element, rect.left));
+                    shared_stack_left_delta += rect.left / 2;
 
                     // Containers in stack except first can be resized up displacing container
                     // above them
@@ -1383,6 +1367,13 @@ fn calculate_vertical_stack_adjustment(resize_dimensions: &[Option<Rect>]) -> Ve
                         resize_bottom(&mut stack[i], rect.bottom);
                         resize_top(&mut stack[i + 1], rect.bottom);
                     }
+                }
+            }
+
+            if shared_stack_left_delta != 0 {
+                for vertical_element in stack.iter_mut() {
+                    vertical_element.left += shared_stack_left_delta;
+                    vertical_element.right -= shared_stack_left_delta;
                 }
             }
         }
@@ -1401,20 +1392,18 @@ fn calculate_right_vertical_stack_adjustment(resize_dimensions: &[Option<Rect>])
             let (master, stack) = result.split_at_mut(1);
             let primary = &mut master[0];
 
+            let mut shared_stack_right_delta = 0;
+
             if let Some(resize) = resize_dimensions[0] {
                 resize_left(primary, resize.left);
-                for s in &mut *stack {
-                    resize_right(s, resize.left);
-                }
+                shared_stack_right_delta += resize.left / 2;
             }
 
-            // Handle stack on the left
+            // Handle stack on the left in O(N)
             for (i, rect) in resize_dimensions[1..].iter().enumerate() {
                 if let Some(rect) = rect {
                     resize_left(primary, rect.right);
-                    stack
-                        .iter_mut()
-                        .for_each(|vertical_element| resize_right(vertical_element, rect.right));
+                    shared_stack_right_delta += rect.right / 2;
 
                     // Containers in stack except first can be resized up displacing container
                     // above them
@@ -1431,6 +1420,12 @@ fn calculate_right_vertical_stack_adjustment(resize_dimensions: &[Option<Rect>])
                     }
                 }
             }
+
+            if shared_stack_right_delta != 0 {
+                for vertical_element in stack.iter_mut() {
+                    vertical_element.right += shared_stack_right_delta;
+                }
+            }
         }
     };
 
@@ -1445,19 +1440,17 @@ fn calculate_horizontal_stack_adjustment(resize_dimensions: &[Option<Rect>]) -> 
         _ => {
             let (primary, rest) = result.split_at_mut(1);
             let primary = &mut primary[0];
+            let mut shared_rest_top_delta = 0;
+
             if let Some(resize_primary) = resize_dimensions[0] {
                 resize_bottom(primary, resize_primary.bottom);
-
-                for horizontal_element in &mut *rest {
-                    resize_top(horizontal_element, resize_primary.bottom);
-                }
+                shared_rest_top_delta += resize_primary.bottom / 2;
             }
 
             for (i, rect) in resize_dimensions[1..].iter().enumerate() {
                 if let Some(rect) = rect {
                     resize_bottom(primary, rect.top);
-                    rest.iter_mut()
-                        .for_each(|vertical_element| resize_top(vertical_element, rect.top));
+                    shared_rest_top_delta += rect.top / 2;
 
                     if i != 0 {
                         resize_right(&mut rest[i - 1], rect.left);
@@ -1468,6 +1461,13 @@ fn calculate_horizontal_stack_adjustment(resize_dimensions: &[Option<Rect>]) -> 
                         resize_right(&mut rest[i], rect.right);
                         resize_left(&mut rest[i + 1], rect.right);
                     }
+                }
+            }
+
+            if shared_rest_top_delta != 0 {
+                for horizontal_element in rest.iter_mut() {
+                    horizontal_element.top += shared_rest_top_delta;
+                    horizontal_element.bottom -= shared_rest_top_delta;
                 }
             }
         }
@@ -1502,6 +1502,8 @@ fn calculate_ultrawide_adjustment(resize_dimensions: &[Option<Rect>]) -> Vec<Rec
             let (secondary, tertiary) = rest.split_at_mut(1);
             let primary = &mut primary[0];
             let secondary = &mut secondary[0];
+            let mut shared_tertiary_left_delta = 0;
+
             // With three or more containers container 0 is in the center
             if let Some(resize_primary) = resize_dimensions[0] {
                 resize_left(primary, resize_primary.left);
@@ -1509,9 +1511,7 @@ fn calculate_ultrawide_adjustment(resize_dimensions: &[Option<Rect>]) -> Vec<Rec
 
                 resize_right(secondary, resize_primary.left);
 
-                for vertical_element in &mut *tertiary {
-                    resize_left(vertical_element, resize_primary.right);
-                }
+                shared_tertiary_left_delta += resize_primary.right / 2;
             }
 
             // Container 1 is on the left
@@ -1520,13 +1520,11 @@ fn calculate_ultrawide_adjustment(resize_dimensions: &[Option<Rect>]) -> Vec<Rec
                 resize_right(secondary, resize_secondary.right);
             }
 
-            // Handle stack on the right
+            // Handle stack on the right in O(N)
             for (i, rect) in resize_dimensions[2..].iter().enumerate() {
                 if let Some(rect) = rect {
                     resize_right(primary, rect.left);
-                    tertiary
-                        .iter_mut()
-                        .for_each(|vertical_element| resize_left(vertical_element, rect.left));
+                    shared_tertiary_left_delta += rect.left / 2;
 
                     // Containers in stack except first can be resized up displacing container
                     // above them
@@ -1541,6 +1539,13 @@ fn calculate_ultrawide_adjustment(resize_dimensions: &[Option<Rect>]) -> Vec<Rec
                         resize_bottom(&mut tertiary[i], rect.bottom);
                         resize_top(&mut tertiary[i + 1], rect.bottom);
                     }
+                }
+            }
+
+            if shared_tertiary_left_delta != 0 {
+                for vertical_element in tertiary.iter_mut() {
+                    vertical_element.left += shared_tertiary_left_delta;
+                    vertical_element.right -= shared_tertiary_left_delta;
                 }
             }
         }

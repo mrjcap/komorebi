@@ -10,6 +10,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use parking_lot::Condvar;
 use parking_lot::Mutex;
 
 pub use engine::AnimationEngine;
@@ -67,6 +68,7 @@ pub const DEFAULT_ANIMATION_FPS: u64 = 60;
 pub const DEFAULT_GHOST_MOVEMENT: bool = false;
 
 lazy_static! {
+    pub static ref ANIMATION_CONDVAR: Condvar = Condvar::new();
     pub static ref ANIMATION_MANAGER: Arc<Mutex<AnimationManager>> =
         Arc::new(Mutex::new(AnimationManager::new()));
     pub static ref ANIMATION_STYLE_GLOBAL: Arc<Mutex<AnimationStyle>> =
