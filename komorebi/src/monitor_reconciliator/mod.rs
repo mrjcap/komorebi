@@ -646,10 +646,27 @@ where
                             }
 
                             // Let's add their state to the cache for later, make sure to use what
-                            // the user set as preference as the id.
+                            // the user set as preference as the id. Preserve any previously cached
+                            // `workspace_config` if a live workspace lacks one so reconnect never
+                            // loses static workspace rules.
                             let dip = DISPLAY_INDEX_PREFERENCES.read();
                             let preferred_id = preferred_cache_id(&dip, m, &id);
-                            monitor_cache.insert(preferred_id, m.clone());
+                            let mut cached_monitor = m.clone();
+                            if let Some(previous) = monitor_cache.get(&preferred_id) {
+                                for (ws_idx, ws) in
+                                    cached_monitor.workspaces_mut().iter_mut().enumerate()
+                                {
+                                    if ws.workspace_config.is_none()
+                                        && let Some(prev_cfg) = previous
+                                            .workspaces()
+                                            .get(ws_idx)
+                                            .and_then(|p| p.workspace_config.clone())
+                                    {
+                                        ws.workspace_config = Some(prev_cfg);
+                                    }
+                                }
+                            }
+                            monitor_cache.insert(preferred_id, cached_monitor);
                         }
                     }
 
@@ -893,7 +910,8 @@ where
                                         }
                                     }
 
-                                    // Apply workspace rules
+                                    // Apply workspace rules (deduplicated so repeated reconnects
+                                    // never accumulate duplicate rules)
                                     let mut workspace_matching_rules =
                                         WORKSPACE_MATCHING_RULES.lock();
                                     if let Some(rules) = workspace
@@ -902,12 +920,15 @@ where
                                         .and_then(|c| c.workspace_rules.as_ref())
                                     {
                                         for r in rules {
-                                            workspace_matching_rules.push(WorkspaceMatchingRule {
+                                            let rule = WorkspaceMatchingRule {
                                                 monitor_index: i,
                                                 workspace_index: j,
                                                 matching_rule: r.clone(),
                                                 initial_only: false,
-                                            });
+                                            };
+                                            if !workspace_matching_rules.contains(&rule) {
+                                                workspace_matching_rules.push(rule);
+                                            }
                                         }
                                     }
 
@@ -917,12 +938,15 @@ where
                                         .and_then(|c| c.initial_workspace_rules.as_ref())
                                     {
                                         for r in rules {
-                                            workspace_matching_rules.push(WorkspaceMatchingRule {
+                                            let rule = WorkspaceMatchingRule {
                                                 monitor_index: i,
                                                 workspace_index: j,
                                                 matching_rule: r.clone(),
                                                 initial_only: true,
-                                            });
+                                            };
+                                            if !workspace_matching_rules.contains(&rule) {
+                                                workspace_matching_rules.push(rule);
+                                            }
                                         }
                                     }
                                 }

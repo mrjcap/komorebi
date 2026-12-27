@@ -16,14 +16,16 @@ EXTENDS Naturals, Sequences, FiniteSets
  *   RemapFocusOnMutation  : remap focused_monitor_idx across removals and preferred insertions
  *   VerifyByIdentity      : classify 3s removal verification by display set identity, not just count
  *   SeparatePauseCauses   : track is_locked and is_suspended separately instead of single ACTIVE bit
- *   ReindexRulesOnAdd     : reindex surviving monitors' workspace rules on preferred-index insertion
+ *   ReindexRulesOnAdd          : reindex surviving monitors' workspace rules on preferred-index insertion
+ *   PreserveConfigOnApplyState : preserve workspace_config across apply_state() so reconnect restores rules
  *)
 
 CONSTANTS
     RemapFocusOnMutation,
     VerifyByIdentity,
     SeparatePauseCauses,
-    ReindexRulesOnAdd
+    ReindexRulesOnAdd,
+    PreserveConfigOnApplyState
 
 Displays == {1, 2, 3}
 MaxEvents == 3
@@ -41,12 +43,15 @@ VARIABLES
     sleep_init_set,       \* Snapshot of Range(wm_monitors) when 3s sleep started
     rule_owner_id,        \* Logical DisplayId that owns a workspace matching rule (Display 2)
     rule_mon_idx,         \* Current 1-based monitor index stored in WORKSPACE_MATCHING_RULES (0 if cached)
+    d1_has_config,        \* Whether Display 1's workspace_config survived apply_state() into monitor_cache
+    d1_rule_idx,          \* Current 1-based monitor index stored for Display 1's rule (0 if absent/lost)
     last_event            \* Observable last transition label (no sticky boolean latches)
 
 vars == <<
     os_displays, wm_monitors, focused_idx, expected_focus_id,
     is_locked, is_suspended, active_flag, phase,
-    sleep_init_count, sleep_init_set, rule_owner_id, rule_mon_idx, last_event
+    sleep_init_count, sleep_init_set, rule_owner_id, rule_mon_idx,
+    d1_has_config, d1_rule_idx, last_event
 >>
 
 Range(s) == { s[i] : i \in 1..Len(s) }
@@ -83,7 +88,20 @@ Init ==
     /\ sleep_init_set = {}
     /\ rule_owner_id = 2
     /\ rule_mon_idx = 2
+    /\ d1_has_config = TRUE
+    /\ d1_rule_idx = 1
     /\ last_event = "Init"
+
+\* Quick restart applies komorebi.state.json (which strips workspace_config) after postload
+ApplyRestartState ==
+    /\ phase = "Idle"
+    /\ d1_has_config = TRUE
+    /\ last_event = "Init"
+    /\ d1_has_config' = PreserveConfigOnApplyState
+    /\ last_event' = "ApplyRestartState"
+    /\ UNCHANGED <<os_displays, wm_monitors, focused_idx, expected_focus_id, is_locked, is_suspended,
+                   active_flag, phase, sleep_init_count, sleep_init_set, rule_owner_id, rule_mon_idx,
+                   d1_rule_idx>>
 
 \* OS display topology changes (unplug or plug display 1, 2, or 3)
 OsUnplug(d) ==
@@ -93,7 +111,8 @@ OsUnplug(d) ==
     /\ os_displays' = os_displays \ {d}
     /\ last_event' = "OsUnplug"
     /\ UNCHANGED <<wm_monitors, focused_idx, expected_focus_id, is_locked, is_suspended,
-                   active_flag, phase, sleep_init_count, sleep_init_set, rule_owner_id, rule_mon_idx>>
+                   active_flag, phase, sleep_init_count, sleep_init_set, rule_owner_id, rule_mon_idx,
+                   d1_has_config, d1_rule_idx>>
 
 OsPlug(d) ==
     /\ phase \in {"Idle", "Sleeping3s"}
@@ -102,7 +121,8 @@ OsPlug(d) ==
     /\ os_displays' = os_displays \cup {d}
     /\ last_event' = "OsPlug"
     /\ UNCHANGED <<wm_monitors, focused_idx, expected_focus_id, is_locked, is_suspended,
-                   active_flag, phase, sleep_init_count, sleep_init_set, rule_owner_id, rule_mon_idx>>
+                   active_flag, phase, sleep_init_count, sleep_init_set, rule_owner_id, rule_mon_idx,
+                   d1_has_config, d1_rule_idx>>
 
 \* Power / session lock transitions
 SessionLock ==
@@ -112,7 +132,8 @@ SessionLock ==
     /\ active_flag' = FALSE
     /\ last_event' = "SessionLock"
     /\ UNCHANGED <<os_displays, wm_monitors, focused_idx, expected_focus_id, is_suspended,
-                   phase, sleep_init_count, sleep_init_set, rule_owner_id, rule_mon_idx>>
+                   phase, sleep_init_count, sleep_init_set, rule_owner_id, rule_mon_idx,
+                   d1_has_config, d1_rule_idx>>
 
 SessionUnlock ==
     /\ phase = "Idle"
@@ -121,7 +142,8 @@ SessionUnlock ==
     /\ active_flag' = IF SeparatePauseCauses THEN (~is_suspended) ELSE TRUE
     /\ last_event' = "SessionUnlock"
     /\ UNCHANGED <<os_displays, wm_monitors, focused_idx, expected_focus_id, is_suspended,
-                   phase, sleep_init_count, sleep_init_set, rule_owner_id, rule_mon_idx>>
+                   phase, sleep_init_count, sleep_init_set, rule_owner_id, rule_mon_idx,
+                   d1_has_config, d1_rule_idx>>
 
 EnterSuspend ==
     /\ phase = "Idle"
@@ -130,7 +152,8 @@ EnterSuspend ==
     /\ active_flag' = FALSE
     /\ last_event' = "EnterSuspend"
     /\ UNCHANGED <<os_displays, wm_monitors, focused_idx, expected_focus_id, is_locked,
-                   phase, sleep_init_count, sleep_init_set, rule_owner_id, rule_mon_idx>>
+                   phase, sleep_init_count, sleep_init_set, rule_owner_id, rule_mon_idx,
+                   d1_has_config, d1_rule_idx>>
 
 ResumeSuspend ==
     /\ phase = "Idle"
@@ -139,7 +162,8 @@ ResumeSuspend ==
     /\ active_flag' = IF SeparatePauseCauses THEN (~is_locked) ELSE TRUE
     /\ last_event' = "ResumeSuspend"
     /\ UNCHANGED <<os_displays, wm_monitors, focused_idx, expected_focus_id, is_locked,
-                   phase, sleep_init_count, sleep_init_set, rule_owner_id, rule_mon_idx>>
+                   phase, sleep_init_count, sleep_init_set, rule_owner_id, rule_mon_idx,
+                   d1_has_config, d1_rule_idx>>
 
 \* Start reconciliation when OS displays diverge from WM monitors
 BeginRemovalSleep ==
@@ -151,7 +175,8 @@ BeginRemovalSleep ==
     /\ sleep_init_set' = Range(wm_monitors)
     /\ last_event' = "BeginRemovalSleep"
     /\ UNCHANGED <<os_displays, wm_monitors, focused_idx, expected_focus_id,
-                   is_locked, is_suspended, active_flag, rule_owner_id, rule_mon_idx>>
+                   is_locked, is_suspended, active_flag, rule_owner_id, rule_mon_idx,
+                   d1_has_config, d1_rule_idx>>
 
 FinishRemovalSleep ==
     /\ phase = "Sleeping3s"
@@ -160,7 +185,7 @@ FinishRemovalSleep ==
          /\ last_event' = "AbortSleepLocked"
          /\ UNCHANGED <<os_displays, wm_monitors, focused_idx, expected_focus_id,
                         is_locked, is_suspended, active_flag, sleep_init_count,
-                        sleep_init_set, rule_owner_id, rule_mon_idx>>
+                        sleep_init_set, rule_owner_id, rule_mon_idx, d1_has_config, d1_rule_idx>>
        ELSE
          LET is_transient ==
                IF VerifyByIdentity
@@ -171,7 +196,7 @@ FinishRemovalSleep ==
               /\ last_event' = "ClassifyTransient"
               /\ UNCHANGED <<os_displays, wm_monitors, focused_idx, expected_focus_id,
                              is_locked, is_suspended, active_flag, sleep_init_count,
-                             sleep_init_set, rule_owner_id, rule_mon_idx>>
+                             sleep_init_set, rule_owner_id, rule_mon_idx, d1_has_config, d1_rule_idx>>
             ELSE
               LET kept == SelectSeq(wm_monitors, LAMBDA d : d \in os_displays)
                   prev_focus_id == IF focused_idx > 0 /\ focused_idx <= Len(wm_monitors)
@@ -183,15 +208,17 @@ FinishRemovalSleep ==
                     ELSE IF RemapFocusOnMutation THEN IndexOf(kept, new_exp_focus)
                     ELSE IF focused_idx > Len(kept) THEN 1 ELSE focused_idx
                   new_rule_idx == IndexOf(kept, rule_owner_id)
+                  new_d1_rule_idx == IF 1 \in Range(kept) THEN IndexOf(kept, 1) ELSE 0
               IN
                 /\ wm_monitors' = kept
                 /\ focused_idx' = new_focus_idx
                 /\ expected_focus_id' = new_exp_focus
                 /\ rule_mon_idx' = new_rule_idx
+                /\ d1_rule_idx' = new_d1_rule_idx
                 /\ phase' = IF os_displays \ Range(kept) # {} THEN "Reconciling" ELSE "Idle"
                 /\ last_event' = "ConfirmRemoval"
                 /\ UNCHANGED <<os_displays, is_locked, is_suspended, active_flag,
-                               sleep_init_count, sleep_init_set, rule_owner_id>>
+                               sleep_init_count, sleep_init_set, rule_owner_id, d1_has_config>>
 
 \* Add a newly connected display (direct from Idle or after ConfirmRemoval)
 ReconcileAdd(d) ==
@@ -211,15 +238,21 @@ ReconcileAdd(d) ==
              ELSE IF rule_owner_id = d THEN IndexOf(next_wm, d)
              ELSE IF ReindexRulesOnAdd THEN IndexOf(next_wm, rule_owner_id)
              ELSE rule_mon_idx
+           new_d1_rule_idx ==
+             IF 1 \notin Range(next_wm) THEN 0
+             ELSE IF d = 1 THEN (IF d1_has_config THEN IndexOf(next_wm, 1) ELSE 0)
+             ELSE IF ReindexRulesOnAdd THEN IndexOf(next_wm, 1)
+             ELSE d1_rule_idx
        IN
          /\ wm_monitors' = next_wm
          /\ focused_idx' = new_focus_idx
          /\ expected_focus_id' = new_exp_focus
          /\ rule_mon_idx' = new_rule_idx
+         /\ d1_rule_idx' = new_d1_rule_idx
          /\ phase' = IF (os_displays \ Range(next_wm)) = {} THEN "Idle" ELSE "Reconciling"
          /\ last_event' = "ReconcileAdd"
          /\ UNCHANGED <<os_displays, is_locked, is_suspended, active_flag,
-                        sleep_init_count, sleep_init_set, rule_owner_id>>
+                        sleep_init_count, sleep_init_set, rule_owner_id, d1_has_config>>
 
 \* Clean reset transition (no artificial stuttering self-loops)
 ResetToInitial ==
@@ -232,6 +265,7 @@ ResetToInitial ==
     /\ Init
 
 Next ==
+    \/ ApplyRestartState
     \/ \E d \in Displays : OsUnplug(d)
     \/ \E d \in Displays : OsPlug(d)
     \/ SessionLock
@@ -267,9 +301,10 @@ InvNoReconcileWhileLocked ==
 InvNoPhantomAfterTransient ==
     (last_event = "ClassifyTransient") => (Range(wm_monitors) \subseteq os_displays)
 
-\* Workspace matching rule monitor index must match its owner's current slot
+\* Workspace matching rule monitor indices must match their owners' current slots (both surviving & reconnected)
 InvWorkspaceRulesConsistent ==
-    (rule_owner_id \in Range(wm_monitors)) => (rule_mon_idx = IndexOf(wm_monitors, rule_owner_id))
+    /\ (rule_owner_id \in Range(wm_monitors)) => (rule_mon_idx = IndexOf(wm_monitors, rule_owner_id))
+    /\ (1 \in Range(wm_monitors)) => (d1_rule_idx = IndexOf(wm_monitors, 1))
 
 \* --- Temporal Liveness ---
 

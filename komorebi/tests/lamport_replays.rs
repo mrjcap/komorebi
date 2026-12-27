@@ -396,3 +396,82 @@ fn lamport_replay_deadlock_detection_multithreaded_stress() {
         );
     }
 }
+
+#[test]
+fn lamport_replay_m6_apply_state_preserves_workspace_config_and_globals() {
+    use komorebi::WorkspaceConfig;
+    use komorebi::core::Rect;
+
+    let (mut wm, sock) = make_wm();
+
+    // Simulate StaticConfig::postload populating workspace_config (with workspace_rules) and globals
+    let ws_cfg: WorkspaceConfig = serde_json::from_value(serde_json::json!({
+        "name": "ws0",
+        "layout": "BSP",
+        "workspace_rules": [
+            { "kind": "Exe", "id": "WindowsTerminal.exe", "matching_strategy": "Equals" }
+        ]
+    }))
+    .unwrap();
+    let offset = Rect {
+        left: 0,
+        top: 90,
+        right: 0,
+        bottom: 98,
+    };
+    {
+        let mon = wm.focused_monitor_mut().unwrap();
+        mon.work_area_offset = Some(offset);
+        let mut ws1 = Workspace::default();
+        ws1.name = Some("ws1".to_string());
+        ws1.workspace_config = Some(ws_cfg.clone());
+        ws1.globals.work_area_offset = Some(offset);
+        mon.workspaces_mut().push_back(ws1);
+
+        let ws0 = mon.workspaces_mut().get_mut(0).unwrap();
+        ws0.workspace_config = Some(ws_cfg);
+        ws0.globals.work_area_offset = Some(offset);
+    }
+
+    // State::from(&wm) strips workspace_config = None and serde skips globals (as komorebi.state.json does)
+    let saved_state: State =
+        serde_json::from_str(&serde_json::to_string(&State::from(&wm)).unwrap()).unwrap();
+    assert!(
+        saved_state.monitors.elements()[0].workspaces()[0]
+            .workspace_config
+            .is_none()
+    );
+    assert!(
+        saved_state.monitors.elements()[0].workspaces()[1]
+            .workspace_config
+            .is_none()
+    );
+
+    // Applying saved_state on restart MUST preserve workspace_config and globals on all workspaces!
+    wm.apply_state(saved_state);
+
+    for ws_idx in [0, 1] {
+        let ws_after = wm
+            .focused_monitor()
+            .unwrap()
+            .workspaces()
+            .get(ws_idx)
+            .unwrap();
+        assert!(
+            ws_after.workspace_config.is_some(),
+            "apply_state() must not wipe workspace_config on ws{ws_idx}"
+        );
+        assert_eq!(
+            ws_after
+                .workspace_config
+                .as_ref()
+                .and_then(|c| c.workspace_rules.as_ref())
+                .map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(ws_after.globals.work_area_offset, Some(offset));
+    }
+
+    drop(wm);
+    let _ = std::fs::remove_file(sock);
+}

@@ -132,7 +132,7 @@ def run_tlc() -> bool:
                     v_desc = f"{v_desc}, DEADLOCK"
                 print(f"  [CTRL] {spec}.buggy.cfg caught expected failure(s): {v_desc}")
             else:
-                print(f"  [FAIL] {spec}.buggy.cfg did NOT fail ΞΒ²Ξ²β€Β¬Ξ²β‚¬Β invariant may be vacuous!")
+                print(f"  [FAIL] {spec}.buggy.cfg did NOT fail ΞΒΞ’Β²ΞΒ²Ξ²β‚¬ΒΞ’Β¬ΞΒ²Ξ²β€Β¬Ξ’Β invariant may be vacuous!")
                 ok = False
     return ok
 
@@ -239,6 +239,17 @@ def verify_code() -> bool:
         "M5: remove_empty_containers clamps/adjusts focused_container_idx",
         "adjust_focus_after_removal" in mr or "clamp_focus_after_empty_removal" in mr or "focus_container(" in mr[mr.find("fn remove_empty_containers"):mr.find("fn remove_empty_containers") + 900],
         "monitor_reconciliator/mod.rs remove_empty_containers must keep focused_container_idx in bounds",
+    ))
+    as_start = wm.find("pub fn apply_state(")
+    as_end = wm.find("pub fn ", as_start + 10)
+    as_body = wm[as_start:as_end]
+    guards.append((
+        "M6: PreserveConfigOnApplyState (apply_state preserves workspace_config, globals, layout_defaults_cache; monitor_reconciliator deduplicates rules)",
+        "workspace.workspace_config.take()" in as_body
+        and "workspace.globals = globals" in as_body
+        and "layout_defaults_cache" in as_body
+        and "if !workspace_matching_rules.contains(&rule)" in mr,
+        "window_manager.rs apply_state must preserve workspace_config/globals/layout_defaults_cache across restarts",
     ))
 
     # 2. SubscriberCommandProtocol & Fail-Stop guards

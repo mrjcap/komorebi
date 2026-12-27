@@ -260,16 +260,27 @@ impl WindowManager {
                     {
                         if let Some(state_workspace) = state_monitor.workspaces().get(workspace_idx)
                         {
-                            // to make sure padding and layout_options changes get applied for users after a quick restart
+                            // Preserve static-config and non-serialized fields stripped by State::from
+                            // so quick restarts do not lose workspace_rules on subsequent monitor
+                            // disconnect/reconnect cycles or wipe padding/layout defaults.
                             let container_padding = workspace.container_padding;
                             let workspace_padding = workspace.workspace_padding;
                             let layout_options = workspace.layout_options;
+                            let workspace_config = workspace.workspace_config.take();
+                            let globals = workspace.globals;
+                            let layout_defaults_cache =
+                                std::mem::take(&mut workspace.layout_defaults_cache);
 
                             *workspace = state_workspace.clone();
 
                             workspace.container_padding = container_padding;
                             workspace.workspace_padding = workspace_padding;
                             workspace.layout_options = layout_options;
+                            if workspace.workspace_config.is_none() {
+                                workspace.workspace_config = workspace_config;
+                            }
+                            workspace.globals = globals;
+                            workspace.layout_defaults_cache = layout_defaults_cache;
 
                             if state_monitor.focused_workspace_idx() == workspace_idx {
                                 focused_workspace = workspace_idx;

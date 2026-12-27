@@ -140,7 +140,13 @@ impl IsolatedUdsServer {
         stream.write_all(payload.as_bytes()).unwrap();
         stream.shutdown(Shutdown::Write).unwrap();
         let mut out = String::new();
-        stream.read_to_string(&mut out).unwrap();
+        match stream.read_to_string(&mut out) {
+            Ok(_) => {}
+            // Windows AF_UNIX can return WSAECONNRESET (10054) when the server closes a
+            // one-way command stream immediately after processing without writing a response.
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+            Err(e) => panic!("unexpected UDS read error: {e}"),
+        }
         out
     }
 
