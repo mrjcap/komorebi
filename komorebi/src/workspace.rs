@@ -657,25 +657,21 @@ impl Workspace {
             .or(self.work_area_offset)
             .or(self.globals.work_area_offset);
 
-        let mut adjusted_work_area = work_area_offset.map_or_else(
-            || work_area,
-            |offset| {
-                let mut with_offset = work_area;
-                with_offset.left += offset.left;
-                with_offset.top += offset.top;
-                with_offset.right -= offset.right;
-                with_offset.bottom -= offset.bottom;
+        let mut adjusted_work_area = work_area_offset.map_or(work_area, |offset| {
+            let mut with_offset = work_area;
+            with_offset.left += offset.left;
+            with_offset.top += offset.top;
+            with_offset.right -= offset.right;
+            with_offset.bottom -= offset.bottom;
 
-                with_offset
-            },
-        );
+            with_offset
+        });
         if (self.containers().len() <= window_based_work_area_offset_limit as usize
             || self.monocle_container.is_some() && window_based_work_area_offset_limit > 0)
             && self.apply_window_based_work_area_offset
         {
-            adjusted_work_area = window_based_work_area_offset.map_or_else(
-                || adjusted_work_area,
-                |offset| {
+            adjusted_work_area =
+                window_based_work_area_offset.map_or(adjusted_work_area, |offset| {
                     let mut with_offset = adjusted_work_area;
                     with_offset.left += offset.left;
                     with_offset.top += offset.top;
@@ -683,8 +679,7 @@ impl Workspace {
                     with_offset.bottom -= offset.bottom;
 
                     with_offset
-                },
-            );
+                });
         }
 
         adjusted_work_area.add_padding(workspace_padding);
