@@ -338,7 +338,7 @@
       <span class="pill">Repository: komorebi (Rust workspace, audit/formal-operational-lamport)</span>
       <span class="pill">Round 1: 410f6775 &rarr; Round 3: Verified</span>
       <span class="pill">TLC: tla2tools.jar v1.7.4 (TLC 2.19, -workers 1 -fp 0 -lncheck final)</span>
-      <span class="pill pill-strong" id="verdict-pill">ROUND-3 VERDICT: ACCEPT (98/100) &mdash; ALL 23 GUARDS, B1/B2/P1 &amp; FULL DEADLOCK SUITE VERIFIED</span>
+      <span class="pill pill-strong" id="verdict-pill">ROUND-3 VERDICT: ACCEPT (98/100) &mdash; ALL 24 GUARDS, M6/B1/B2/P1 &amp; LIVE DESKTOP TESTS VERIFIED</span>
     </div>
   </div>
 </header>
@@ -347,7 +347,7 @@
   <nav class="tabs" role="tablist">
     <button class="active" data-tab="essay">1. Referee Essay &amp; Footnotes</button>
     <button data-tab="traces">2. Interactive TLC2 Trace Explorer</button>
-    <button data-tab="ledger">3. Searchable Audit Ledger (27 Findings)</button>
+    <button data-tab="ledger">3. Searchable Audit Ledger (28 Findings)</button>
     <button data-tab="scorecard">4. Rigor Scorecard &amp; Revisions</button>
   </nav>
 
@@ -356,18 +356,18 @@
     <div class="kpi-grid">
       <div class="kpi">
         <div class="label">Workspace Rust Tests</div>
-        <div class="val">644 / 644</div>
-        <div class="sub">639 headless + all 5/5 real-desktop Win32 GUI/D2D/DWM/compat tests &bull; 313/313 deadlock_detection PASS</div>
+        <div class="val">645 / 645</div>
+        <div class="sub">640 headless + all 5/5 real-desktop Win32 GUI/D2D/DWM/compat tests &bull; 18/18 replays PASS</div>
       </div>
       <div class="kpi">
         <div class="label">TLC2 Distinct States</div>
-        <div class="val">11,829</div>
+        <div class="val">11,830</div>
         <div class="sub">5/5 specs PASS (23 safety, 5 deadlock, 5 liveness) + 5/5 buggy controls FAIL</div>
       </div>
       <div class="kpi">
         <div class="label">Code Conformance Guards</div>
-        <div class="val" id="kpi-guards">0/23 &rarr; 23/23</div>
-        <div class="sub">All 23 real Rust guards (M1β€“M5, S1β€“S8, G1β€“G2, L1β€“L3, A1β€“A2, B1, B2, P1) PASS</div>
+        <div class="val" id="kpi-guards">0/24 &rarr; 24/24</div>
+        <div class="sub">All 24 real Rust guards (M1β€“M6, S1β€“S8, G1β€“G2, L1β€“L3, A1β€“A2, B1, B2, P1) PASS</div>
       </div>
       <div class="kpi">
         <div class="label">Live E2E &amp; Schema Parity</div>
@@ -790,6 +790,7 @@ const LEDGER = [
   { id: "M3", sev: "HIGH", cat: "StateMachine", loc: "monitor_reconciliator/mod.rs:655-730,930-945,1050-1068", desc: "Added remap_focused_monitor_index across both removals and preferred-index insertions and preserved restored workspace focus.", status: "FIXED (Round 2)" },
   { id: "M4", sev: "HIGH", cat: "StateMachine", loc: "komorebi/src/windows_api.rs:421-430", desc: "Fixed monitor_usr_idx_map overflow to insert at idx + 1 instead of overwriting max key.", status: "FIXED (Round 2)" },
   { id: "M5", sev: "HIGH", cat: "StateMachine", loc: "monitor_reconciliator/mod.rs:1079-1108", desc: "Fixed remove_empty_containers to shift and clamp focused_container_idx within remaining container bounds.", status: "FIXED (Round 2)" },
+  { id: "M6", sev: "CRITICAL", cat: "StateMachine", loc: "window_manager.rs:263-282 / monitor_reconciliator/mod.rs:647-668,900-935", desc: "Caught live on dual-monitor hotplug after quick restart: apply_state() overwrote workspaces from komorebi.state.json without preserving workspace_config, globals, or layout_defaults_cache, wiping all disconnected monitor workspace_rules permanently on reconnect. Preserved all three fields in apply_state(), inherited cached workspace_config on disconnect, deduplicated restored rules, modeled in MonitorHotplugReconciliation.tla (PreserveConfigOnApplyState), and added lamport_replay_m6_apply_state_preserves_workspace_config_and_globals.", status: "FIXED (Live Hotplug Closure)" },
   { id: "L2", sev: "HIGH", cat: "Concurrency", loc: "komorebi/src/process_event.rs:145-153", desc: "Moved Destroy metadata eviction, live_resize cleanup, and already_moved_window_handles pruning ahead of should_manage() early return.", status: "FIXED (Round 2)" },
   { id: "L3", sev: "HIGH", cat: "Concurrency", loc: "komorebi/src/reaper.rs:171-225", desc: "Isolated per-HWND workspace.update() and on_destroy() errors in process_notification_batch so remaining batch HWNDs are never orphaned.", status: "FIXED (Round 2)" },
   { id: "G2", sev: "HIGH", cat: "Concurrency", loc: "stackbar_manager/mod.rs / transparency_manager.rs", desc: "Added RAII worker-busy guards, error-path hint sync, 250ms restart backoff, wm.lock()-before-clear recheck, and unfocused monocle KNOWN_HWNDS tracking.", status: "FIXED (Round 2)" },
