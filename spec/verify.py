@@ -3,14 +3,16 @@
 Komorebi Formal + Operational Verification Harness.
 
 Modes:
-  --tlc          Run pinned TLC2 (tla2tools.jar v1.7.4, -workers 1 -fp 0 -lncheck final)
-                 against all 5 specs (fixed .cfg must pass; .buggy.cfg controls must fail).
-  --statechart   Render /pstack:statechart views via bun + statechart.ts into temp dirs.
-  --verify-code  Check real-code conformance guards mapping every TLA+ guard to Rust source.
-  --replay-bug   Run deterministic Rust counterexample replay tests (lamport_replay_*).
-  --e2e          Run real compiled binary + live UDS socket + JSON schema contract-parity suite.
-  --drift        Check spec/SYNC_COMMIT against HEAD and verify LF-only git index EOLs.
-  --all          Run all verification layers.
+  --tlc            Run pinned TLC2 (tla2tools.jar v1.7.4, -workers 1 -fp 0 -lncheck final)
+                   against all 7 specs (fixed .cfg must pass; .buggy.cfg controls must fail).
+  --statechart     Render /pstack:statechart views via bun + statechart.ts into temp dirs.
+  --verify-code    Check real-code conformance guards mapping every TLA+ guard to Rust source.
+  --replay-bug     Run deterministic Rust counterexample replay tests (lamport_replay_*).
+  --trace-validate Export real Rust runtime trace and validate it against StatePersistenceAndHotplug
+                   in TLC2 (plus a mutated buggy-trace negative control).
+  --e2e            Run real compiled binary + live UDS socket + JSON schema contract-parity suite.
+  --drift          Check spec/SYNC_COMMIT against HEAD and verify LF-only git index EOLs.
+  --all            Run all verification layers.
 """
 
 from __future__ import annotations
@@ -34,6 +36,8 @@ SPECS = [
     "ManagerWakeupGates",
     "LockOrderAndReaperCache",
     "AnimationAndWorkspaceLifecycle",
+    "StatePersistenceAndHotplug",
+    "Win32BorderLifecycle",
 ]
 
 
@@ -132,7 +136,7 @@ def run_tlc() -> bool:
                     v_desc = f"{v_desc}, DEADLOCK"
                 print(f"  [CTRL] {spec}.buggy.cfg caught expected failure(s): {v_desc}")
             else:
-                print(f"  [FAIL] {spec}.buggy.cfg did NOT fail ΞΒΞ’Β²ΞΒ²Ξ²β‚¬ΒΞ’Β¬ΞΒ²Ξ²β€Β¬Ξ’Β invariant may be vacuous!")
+                print(f"  [FAIL] {spec}.buggy.cfg did NOT fail -- invariant may be vacuous!")
                 ok = False
     return ok
 
@@ -189,6 +193,19 @@ def read_src(rel: str) -> str:
     return (REPO_ROOT / rel).read_text(encoding="utf-8", errors="replace")
 
 
+def _destructure_blocks_exhaustive(src_slice: str, expected_structs: tuple[str, ...]) -> bool:
+    """Return True iff every expected struct destructuring exists and uses no `..` rest wildcard."""
+    for struct_name in expected_structs:
+        matches = re.findall(rf"let\s+{struct_name}\s*\{{([^}}]*)\}}\s*=", src_slice)
+        if not matches:
+            return False
+        for body in matches:
+            code_only = re.sub(r"//[^\n]*", "", body)
+            if ".." in code_only:
+                return False
+    return True
+
+
 def verify_code() -> bool:
     """Real-code conformance guards tying every TLA+ guard constant to concrete Rust code."""
     guards: list[tuple[str, bool, str]] = []
@@ -243,13 +260,19 @@ def verify_code() -> bool:
     as_start = wm.find("pub fn apply_state(")
     as_end = wm.find("pub fn ", as_start + 10)
     as_body = wm[as_start:as_end]
+    mrw_start = wm.find("fn merge_restored_workspace(")
+    mrw_end = wm.find("impl WindowManager", mrw_start)
+    mrw_body = wm[mrw_start:mrw_end]
     guards.append((
-        "M6: PreserveConfigOnApplyState (apply_state preserves workspace_config, globals, layout_defaults_cache; monitor_reconciliator deduplicates rules)",
-        "workspace.workspace_config.take()" in as_body
-        and "workspace.globals = globals" in as_body
-        and "layout_defaults_cache" in as_body
+        "M6: PreserveConfigOnApplyState (apply_state uses merge_restored_workspace; monitor_reconciliator caches config and deduplicates rules)",
+        "merge_restored_workspace(" in as_body
+        and "merged.workspace_config = current_workspace_config" in mrw_body
+        and "merged.globals = globals" in mrw_body
+        and "merged.layout_defaults_cache = layout_defaults_cache" in mrw_body
+        and "fn cache_disconnected_monitor(" in mr
+        and "fn restore_workspace_rules_for_slot(" in mr
         and "if !workspace_matching_rules.contains(&rule)" in mr,
-        "window_manager.rs apply_state must preserve workspace_config/globals/layout_defaults_cache across restarts",
+        "window_manager.rs apply_state must preserve workspace_config/globals/layout_defaults_cache and monitor_reconciliator must cache/dedup rules",
     ))
 
     # 2. SubscriberCommandProtocol & Fail-Stop guards
@@ -364,7 +387,8 @@ def verify_code() -> bool:
         "B2: Floating-window external drag detection (floating_window_rects in Workspace, MoveResizeEnd, State::has_been_modified)",
         "pub floating_window_rects: HashMap<isize, Rect>" in ws
         and "record_floating_window_rect" in pe
-        and "snapshot.floating_window_rects == live.floating_window_rects" in state_rs,
+        and "floating_window_rects: s_floating_window_rects" in state_rs
+        and "s_floating_window_rects == l_floating_window_rects" in state_rs,
         "External OS drags of floating windows must update Workspace.floating_window_rects and trigger State::has_been_modified",
     ))
     pipe_start = pc.find("SocketMessage::AddSubscriberPipe(")
@@ -375,6 +399,23 @@ def verify_code() -> bool:
         pipe_body.count("validate_subscriber_socket_name(") >= 2
         and pipe_body.find("connect(&pipe_path)") < pipe_body.find("SUBSCRIPTION_PIPES.lock()"),
         "AddSubscriberPipe/RemoveSubscriberPipe must validate subscriber names and connect before locking SUBSCRIPTION_PIPES",
+    ))
+
+    # 7. Extension #1 compile-time exhaustive struct-field classification guard
+    ws_eq_start = state_rs.find("fn workspace_state_eq(")
+    mon_eq_start = state_rs.find("fn monitor_state_eq(", ws_eq_start)
+    impl_state_start = state_rs.find("impl State", mon_eq_start)
+    guards.append((
+        "F1: ExhaustiveStructDestructuring (no `..` rest wildcards in workspace_state_eq, monitor_state_eq, State::has_been_modified, merge_restored_workspace)",
+        ws_eq_start != -1
+        and mon_eq_start != -1
+        and impl_state_start != -1
+        and mrw_start != -1
+        and _destructure_blocks_exhaustive(state_rs[ws_eq_start:mon_eq_start], ("Workspace",))
+        and _destructure_blocks_exhaustive(state_rs[mon_eq_start:impl_state_start], ("Monitor",))
+        and _destructure_blocks_exhaustive(hbm_body, ("Self",))
+        and _destructure_blocks_exhaustive(mrw_body, ("Workspace",)),
+        "state.rs and window_manager.rs must exhaustively destructure Workspace/Monitor/State without `..`",
     ))
 
     # Refine S8 check cleanly without tautological `or`
@@ -431,6 +472,209 @@ def run_replay_bug() -> bool:
     print(f"  [FAIL] deadlock_detection replay tests failed (exit={res_dd.returncode})")
     print(dd_out[-1200:])
     return False
+
+
+def _tla_bool(val: bool) -> str:
+    return "TRUE" if val else "FALSE"
+
+
+def _tla_display_bool_fn(mapping: dict[str, bool]) -> str:
+    v1 = _tla_bool(bool(mapping["1"]))
+    v2 = _tla_bool(bool(mapping["2"]))
+    return f"[d \\in Displays |-> IF d = 1 THEN {v1} ELSE {v2}]"
+
+
+def _tla_display_int_fn(mapping: dict[str, int]) -> str:
+    v1 = int(mapping["1"])
+    v2 = int(mapping["2"])
+    return f"[d \\in Displays |-> IF d = 1 THEN {v1} ELSE {v2}]"
+
+
+def _render_trace_check_tla(module_name: str, steps: list[dict[str, object]]) -> str:
+    recs: list[str] = []
+    for step in steps:
+        wm_seq = ", ".join(str(int(x)) for x in step["wm_monitors"])  # type: ignore[union-attr]
+        rec = (
+            "    [\n"
+            f"        wm_monitors |-> <<{wm_seq}>>,\n"
+            f"        live_has_cfg |-> {_tla_display_bool_fn(step['live_has_cfg'])},\n"  # type: ignore[arg-type]
+            f"        cache_has_cfg |-> {_tla_display_bool_fn(step['cache_has_cfg'])},\n"  # type: ignore[arg-type]
+            f"        dumped_valid |-> {_tla_bool(bool(step['dumped_valid']))},\n"
+            f"        rule_idx |-> {_tla_display_int_fn(step['rule_idx'])},\n"  # type: ignore[arg-type]
+            f"        rule_dup |-> {_tla_bool(bool(step['rule_dup']))},\n"
+            f"        chrome_mon |-> {int(step['chrome_mon'])},\n"  # type: ignore[arg-type]
+            f'        last_event |-> "{step["last_event"]}"\n'
+            "    ]"
+        )
+        recs.append(rec)
+    trace_body = ",\n".join(recs)
+    return (
+        f"---- MODULE {module_name} ----\n"
+        "EXTENDS StatePersistenceAndHotplug\n\n"
+        "VARIABLE pc\n\n"
+        "traceVars == <<vars, pc>>\n\n"
+        "Trace == <<\n"
+        f"{trace_body}\n"
+        ">>\n\n"
+        "StateMatches(rec) ==\n"
+        "    /\\ wm_monitors = rec.wm_monitors\n"
+        "    /\\ live_has_cfg = rec.live_has_cfg\n"
+        "    /\\ cache_has_cfg = rec.cache_has_cfg\n"
+        "    /\\ dumped_valid = rec.dumped_valid\n"
+        "    /\\ rule_idx = rec.rule_idx\n"
+        "    /\\ rule_dup = rec.rule_dup\n"
+        "    /\\ chrome_mon = rec.chrome_mon\n"
+        "    /\\ last_event = rec.last_event\n\n"
+        "NextStateMatches(rec) ==\n"
+        "    /\\ wm_monitors' = rec.wm_monitors\n"
+        "    /\\ live_has_cfg' = rec.live_has_cfg\n"
+        "    /\\ cache_has_cfg' = rec.cache_has_cfg\n"
+        "    /\\ dumped_valid' = rec.dumped_valid\n"
+        "    /\\ rule_idx' = rec.rule_idx\n"
+        "    /\\ rule_dup' = rec.rule_dup\n"
+        "    /\\ chrome_mon' = rec.chrome_mon\n"
+        "    /\\ last_event' = rec.last_event\n\n"
+        "TraceInit ==\n"
+        "    /\\ Init\n"
+        "    /\\ pc = 1\n"
+        "    /\\ StateMatches(Trace[1])\n\n"
+        "TraceStep ==\n"
+        "    /\\ pc < Len(Trace)\n"
+        "    /\\ Next\n"
+        "    /\\ NextStateMatches(Trace[pc + 1])\n"
+        "    /\\ pc' = pc + 1\n\n"
+        "TraceDone ==\n"
+        "    /\\ pc = Len(Trace)\n"
+        "    /\\ UNCHANGED traceVars\n\n"
+        "TraceNext ==\n"
+        "    TraceStep \\/ TraceDone\n\n"
+        "TraceSpec ==\n"
+        "    /\\ TraceInit\n"
+        "    /\\ [][TraceNext]_traceVars\n"
+        "    /\\ WF_traceVars(TraceStep)\n\n"
+        "TraceMatched == <>(pc = Len(Trace))\n"
+        "====\n"
+    )
+
+
+def run_trace_validate() -> bool:
+    """Export real Rust execution trace and validate it in TLC against StatePersistenceAndHotplug."""
+    jar = find_tla2tools()
+    print("[TRACE-VALIDATE] Generating live Rust execution trace (12:38 restart + hotplug scenario)...")
+    with tempfile.TemporaryDirectory(prefix="komorebi_trace_") as td:
+        tmp = Path(td)
+        trace_file = tmp / "rust_trace.json"
+        env = os.environ.copy()
+        env["KOMOREBI_TRACE_OUT"] = str(trace_file)
+        res = run_cmd(
+            [
+                "cargo",
+                "test",
+                "-p",
+                "komorebi",
+                "--lib",
+                "monitor_reconciliator::tests::lamport_replay_e2e_1238_restart_hotplug_chrome_trace",
+                "--",
+                "--exact",
+            ],
+            REPO_ROOT,
+            env=env,
+        )
+        if res.returncode != 0 or "1 passed; 0 failed" not in res.stdout or not trace_file.is_file():
+            print(f"  [FAIL] Rust trace emitter failed (exit={res.returncode})")
+            print((res.stdout + res.stderr)[-1200:])
+            return False
+
+        steps: list[dict[str, object]] = json.loads(trace_file.read_text(encoding="utf-8"))
+        if len(steps) < 8:
+            print(f"  [FAIL] Expected >= 8 trace states, got {len(steps)}")
+            return False
+
+        shutil.copy2(SPEC_DIR / "StatePersistenceAndHotplug.tla", tmp / "StatePersistenceAndHotplug.tla")
+        cfg_text = (
+            "SPECIFICATION TraceSpec\n"
+            "CONSTANTS\n"
+            "    PreserveConfigOnApplyState = TRUE\n"
+            "    InheritCacheConfigOnDisconnect = TRUE\n"
+            "    ReindexRulesOnReconnect = TRUE\n"
+            "    DeduplicateRulesOnReconnect = TRUE\n"
+            "INVARIANTS\n"
+            "    InvTypeOK\n"
+            "    InvLiveHasConfigWhenManaged\n"
+            "    InvRulesMatchPhysicalMonitor\n"
+            "    InvChromeNeverYankedToDisplay1\n"
+            "    InvNoDuplicateRules\n"
+            "PROPERTY\n"
+            "    TraceMatched\n"
+        )
+        (tmp / "TraceCheck.tla").write_text(_render_trace_check_tla("TraceCheck", steps), encoding="utf-8")
+        (tmp / "TraceCheck.cfg").write_text(cfg_text, encoding="utf-8")
+
+        tlc_ok = run_cmd(
+            [
+                "java",
+                "-XX:+UseParallelGC",
+                "-cp",
+                str(jar),
+                "tlc2.TLC",
+                "-metadir",
+                str(tmp / "meta_ok"),
+                "-workers",
+                "1",
+                "-fp",
+                "0",
+                "-lncheck",
+                "final",
+                "-cleanup",
+                "-config",
+                "TraceCheck.cfg",
+                "TraceCheck.tla",
+            ],
+            tmp,
+        )
+        if tlc_ok.returncode != 0 or "No error has been found." not in tlc_ok.stdout:
+            print(f"  [FAIL] TLC rejected real Rust trace (exit={tlc_ok.returncode})")
+            print((tlc_ok.stdout + tlc_ok.stderr)[-1200:])
+            return False
+        events = " -> ".join(str(s["last_event"]) for s in steps)
+        print(f"  [PASS] TLC validated {len(steps)}/{len(steps)} real Rust runtime states against StatePersistenceAndHotplug ({events})")
+
+        # Negative control: mutate step 5 (Reconnect1) to the exact buggy M6 state (wiped config & missing rule)
+        bad_steps = json.loads(json.dumps(steps))
+        bad_steps[4]["live_has_cfg"]["1"] = False
+        bad_steps[4]["rule_idx"]["1"] = 0
+        (tmp / "TraceCheckNeg.tla").write_text(_render_trace_check_tla("TraceCheckNeg", bad_steps), encoding="utf-8")
+        (tmp / "TraceCheckNeg.cfg").write_text(cfg_text, encoding="utf-8")
+
+        tlc_neg = run_cmd(
+            [
+                "java",
+                "-XX:+UseParallelGC",
+                "-cp",
+                str(jar),
+                "tlc2.TLC",
+                "-metadir",
+                str(tmp / "meta_neg"),
+                "-workers",
+                "1",
+                "-fp",
+                "0",
+                "-lncheck",
+                "final",
+                "-cleanup",
+                "-config",
+                "TraceCheckNeg.cfg",
+                "TraceCheckNeg.tla",
+            ],
+            tmp,
+        )
+        if tlc_neg.returncode == 0:
+            print("  [FAIL] TLC accepted mutated buggy M6 trace -- trace validation is vacuous!")
+            return False
+        neg_out = tlc_neg.stdout + tlc_neg.stderr
+        reason = "DEADLOCK" if "Deadlock reached" in neg_out or tlc_neg.returncode == 11 else f"exit={tlc_neg.returncode}"
+        print(f"  [CTRL] TLC rejected mutated buggy M6 trace as expected ({reason})")
+        return True
 
 
 def run_e2e() -> bool:
@@ -560,12 +804,22 @@ def main() -> int:
     parser.add_argument("--statechart", action="store_true")
     parser.add_argument("--verify-code", action="store_true")
     parser.add_argument("--replay-bug", action="store_true")
+    parser.add_argument("--trace-validate", action="store_true")
     parser.add_argument("--e2e", action="store_true")
     parser.add_argument("--drift", action="store_true")
     parser.add_argument("--all", action="store_true")
     args = parser.parse_args()
 
-    if not any([args.tlc, args.statechart, args.verify_code, args.replay_bug, args.e2e, args.drift, args.all]):
+    if not any([
+        args.tlc,
+        args.statechart,
+        args.verify_code,
+        args.replay_bug,
+        args.trace_validate,
+        args.e2e,
+        args.drift,
+        args.all,
+    ]):
         parser.print_help()
         return 2
 
@@ -578,6 +832,8 @@ def main() -> int:
         all_ok = verify_code() and all_ok
     if args.all or args.replay_bug:
         all_ok = run_replay_bug() and all_ok
+    if args.all or args.trace_validate:
+        all_ok = run_trace_validate() and all_ok
     if args.all or args.e2e:
         all_ok = run_e2e() and all_ok
     if args.all or args.drift:

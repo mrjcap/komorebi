@@ -651,22 +651,7 @@ where
                             // loses static workspace rules.
                             let dip = DISPLAY_INDEX_PREFERENCES.read();
                             let preferred_id = preferred_cache_id(&dip, m, &id);
-                            let mut cached_monitor = m.clone();
-                            if let Some(previous) = monitor_cache.get(&preferred_id) {
-                                for (ws_idx, ws) in
-                                    cached_monitor.workspaces_mut().iter_mut().enumerate()
-                                {
-                                    if ws.workspace_config.is_none()
-                                        && let Some(prev_cfg) = previous
-                                            .workspaces()
-                                            .get(ws_idx)
-                                            .and_then(|p| p.workspace_config.clone())
-                                    {
-                                        ws.workspace_config = Some(prev_cfg);
-                                    }
-                                }
-                            }
-                            monitor_cache.insert(preferred_id, cached_monitor);
+                            cache_disconnected_monitor(&mut monitor_cache, preferred_id, m);
                         }
                     }
 
@@ -914,41 +899,12 @@ where
                                     // never accumulate duplicate rules)
                                     let mut workspace_matching_rules =
                                         WORKSPACE_MATCHING_RULES.lock();
-                                    if let Some(rules) = workspace
-                                        .workspace_config
-                                        .as_ref()
-                                        .and_then(|c| c.workspace_rules.as_ref())
-                                    {
-                                        for r in rules {
-                                            let rule = WorkspaceMatchingRule {
-                                                monitor_index: i,
-                                                workspace_index: j,
-                                                matching_rule: r.clone(),
-                                                initial_only: false,
-                                            };
-                                            if !workspace_matching_rules.contains(&rule) {
-                                                workspace_matching_rules.push(rule);
-                                            }
-                                        }
-                                    }
-
-                                    if let Some(rules) = workspace
-                                        .workspace_config
-                                        .as_ref()
-                                        .and_then(|c| c.initial_workspace_rules.as_ref())
-                                    {
-                                        for r in rules {
-                                            let rule = WorkspaceMatchingRule {
-                                                monitor_index: i,
-                                                workspace_index: j,
-                                                matching_rule: r.clone(),
-                                                initial_only: true,
-                                            };
-                                            if !workspace_matching_rules.contains(&rule) {
-                                                workspace_matching_rules.push(rule);
-                                            }
-                                        }
-                                    }
+                                    restore_workspace_rules_for_slot(
+                                        &mut workspace_matching_rules,
+                                        i,
+                                        j,
+                                        workspace,
+                                    );
                                 }
 
                                 // Restore windows from new monitor and update the focused
@@ -1170,6 +1126,70 @@ fn remove_empty_containers(
         workspace.focus_container(adjusted);
     } else if workspace.focused_container_idx() >= remaining {
         workspace.focus_container(remaining - 1);
+    }
+}
+
+fn cache_disconnected_monitor(
+    monitor_cache: &mut HashMap<String, Monitor>,
+    preferred_id: String,
+    monitor: &Monitor,
+) {
+    let mut cached_monitor = monitor.clone();
+    if let Some(previous) = monitor_cache.get(&preferred_id) {
+        for (ws_idx, ws) in cached_monitor.workspaces_mut().iter_mut().enumerate() {
+            if ws.workspace_config.is_none()
+                && let Some(prev_cfg) = previous
+                    .workspaces()
+                    .get(ws_idx)
+                    .and_then(|p| p.workspace_config.clone())
+            {
+                ws.workspace_config = Some(prev_cfg);
+            }
+        }
+    }
+    monitor_cache.insert(preferred_id, cached_monitor);
+}
+
+fn restore_workspace_rules_for_slot(
+    workspace_matching_rules: &mut Vec<WorkspaceMatchingRule>,
+    monitor_index: usize,
+    workspace_index: usize,
+    workspace: &Workspace,
+) {
+    if let Some(rules) = workspace
+        .workspace_config
+        .as_ref()
+        .and_then(|c| c.workspace_rules.as_ref())
+    {
+        for r in rules {
+            let rule = WorkspaceMatchingRule {
+                monitor_index,
+                workspace_index,
+                matching_rule: r.clone(),
+                initial_only: false,
+            };
+            if !workspace_matching_rules.contains(&rule) {
+                workspace_matching_rules.push(rule);
+            }
+        }
+    }
+
+    if let Some(rules) = workspace
+        .workspace_config
+        .as_ref()
+        .and_then(|c| c.initial_workspace_rules.as_ref())
+    {
+        for r in rules {
+            let rule = WorkspaceMatchingRule {
+                monitor_index,
+                workspace_index,
+                matching_rule: r.clone(),
+                initial_only: true,
+            };
+            if !workspace_matching_rules.contains(&rule) {
+                workspace_matching_rules.push(rule);
+            }
+        }
     }
 }
 
@@ -2182,5 +2202,319 @@ mod tests {
         assert_eq!(ws.containers().len(), 1);
         assert_eq!(ws.focused_container_idx(), 0);
         assert!(ws.focused_container().is_some());
+    }
+
+    #[test]
+    fn lamport_replay_e2e_1238_restart_hotplug_chrome_trace()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::WorkspaceConfig;
+        use crate::config_generation::MatchingRule;
+        use crate::container::Container;
+        use crate::ring::Ring;
+        use crate::window::Window;
+        use std::sync::atomic::AtomicU64;
+        use uds_windows::UnixListener;
+
+        static TRACE_SOCK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+        let d1_cfg: WorkspaceConfig = serde_json::from_value(serde_json::json!({
+            "name": "term",
+            "layout": "BSP",
+            "workspace_rules": [
+                { "kind": "Exe", "id": "WindowsTerminal.exe", "matching_strategy": "Equals" }
+            ]
+        }))?;
+        let d2_cfg: WorkspaceConfig = serde_json::from_value(serde_json::json!({
+            "name": "browser",
+            "layout": "BSP",
+            "workspace_rules": [
+                { "kind": "Exe", "id": "chrome.exe", "matching_strategy": "Equals" }
+            ]
+        }))?;
+
+        let make_mon = |id: isize, name: &str, dev: &str, serial: &str, cfg: &WorkspaceConfig| {
+            let mut m = Monitor::placeholder();
+            m.id = id;
+            m.name = name.to_string();
+            m.device_id = dev.to_string();
+            m.serial_number_id = Some(serial.to_string());
+            let ws = Workspace {
+                name: Some(cfg.name.clone()),
+                workspace_config: Some(cfg.clone()),
+                ..Default::default()
+            };
+            m.workspaces_mut().push_back(ws);
+            m
+        };
+
+        let m1 = make_mon(101, "DISPLAY2", "DEV-D1", "SERIAL-DISPLAY-1", &d1_cfg);
+        let mut m2 = make_mon(202, "DISPLAY1", "DEV-D2", "SERIAL-DISPLAY-2", &d2_cfg);
+        let mut chrome_c = Container::default();
+        chrome_c.windows_mut().push_back(Window::from(4785338));
+        m2.workspaces_mut()[0].containers_mut().push_back(chrome_c);
+
+        let mut monitors = Ring::default();
+        monitors.elements_mut().push_back(m1.clone());
+        monitors.elements_mut().push_back(m2.clone());
+
+        let sock_path = std::env::temp_dir().join(format!(
+            "komorebi_trace_e2e_{}_{}.sock",
+            std::process::id(),
+            TRACE_SOCK_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let (_tx, rx) = crossbeam_channel::unbounded();
+        let mut wm = WindowManager {
+            monitors,
+            monitor_usr_idx_map: HashMap::from([(0, 0), (1, 1)]),
+            incoming_events: rx,
+            command_listener: UnixListener::bind(&sock_path)?,
+            is_paused: false,
+            virtual_desktop_id: None,
+            work_area_offset: None,
+            window_management_behaviour: Default::default(),
+            cross_monitor_move_behaviour: Default::default(),
+            cross_boundary_behaviour: Default::default(),
+            unmanaged_window_operation_behaviour: Default::default(),
+            monocle_focus_behaviour: Default::default(),
+            resize_delta: 50,
+            focus_follows_mouse: None,
+            mouse_follows_focus: false,
+            hotwatch: hotwatch::Hotwatch::new()?,
+            pending_move_op: Arc::new(None),
+            has_pending_raise_op: false,
+            already_moved_window_handles: Default::default(),
+            known_hwnds: HashMap::new(),
+            uncloack_to_ignore: 0,
+        };
+
+        let mut monitor_cache: HashMap<String, Monitor> = HashMap::new();
+        monitor_cache.insert("SERIAL-DISPLAY-1".to_string(), m1);
+        monitor_cache.insert("SERIAL-DISPLAY-2".to_string(), m2);
+
+        let mut rules: Vec<WorkspaceMatchingRule> = Vec::new();
+        restore_workspace_rules_for_slot(&mut rules, 0, 0, &wm.monitors()[0].workspaces()[0]);
+        restore_workspace_rules_for_slot(&mut rules, 1, 0, &wm.monitors()[1].workspaces()[0]);
+
+        let mut dumped_valid = false;
+        let mut chrome_mon: usize = 2; // Logical Display 2 (SERIAL-DISPLAY-2)
+        let mut trace_steps: Vec<serde_json::Value> = Vec::new();
+
+        let rule_id_for = |rs: &[WorkspaceMatchingRule], exe: &str| -> usize {
+            rs.iter()
+                .find(|r| match &r.matching_rule {
+                    MatchingRule::Simple(s) => s.id == exe,
+                    MatchingRule::Composite(_) => false,
+                })
+                .map_or(0, |r| r.monitor_index + 1)
+        };
+        let has_dup_rules = |rs: &[WorkspaceMatchingRule]| -> bool {
+            rs.iter().enumerate().any(|(i, r)| rs[i + 1..].contains(r))
+        };
+        let record_step = |trace: &mut Vec<serde_json::Value>,
+                           wm: &WindowManager,
+                           cache: &HashMap<String, Monitor>,
+                           rules: &[WorkspaceMatchingRule],
+                           dumped: bool,
+                           chrome_display: usize,
+                           event: &str| {
+            let wm_seq: Vec<usize> = wm
+                .monitors()
+                .iter()
+                .map(|m| if m.id == 101 { 1 } else { 2 })
+                .collect();
+            let live_cfg_for = |id: isize, fallback_key: &str| -> bool {
+                wm.monitors().iter().find(|m| m.id == id).map_or_else(
+                    || {
+                        cache
+                            .get(fallback_key)
+                            .and_then(|c| c.workspaces().front())
+                            .is_some_and(|w| w.workspace_config.is_some())
+                    },
+                    |m| m.workspaces()[0].workspace_config.is_some(),
+                )
+            };
+            let cache_cfg_for = |key: &str| -> bool {
+                cache
+                    .get(key)
+                    .and_then(|c| c.workspaces().front())
+                    .is_some_and(|w| w.workspace_config.is_some())
+            };
+            trace.push(serde_json::json!({
+                "wm_monitors": wm_seq,
+                "live_has_cfg": {
+                    "1": live_cfg_for(101, "SERIAL-DISPLAY-1"),
+                    "2": live_cfg_for(202, "SERIAL-DISPLAY-2"),
+                },
+                "cache_has_cfg": {
+                    "1": cache_cfg_for("SERIAL-DISPLAY-1"),
+                    "2": cache_cfg_for("SERIAL-DISPLAY-2"),
+                },
+                "dumped_valid": dumped,
+                "rule_idx": {
+                    "1": rule_id_for(rules, "WindowsTerminal.exe"),
+                    "2": rule_id_for(rules, "chrome.exe"),
+                },
+                "rule_dup": has_dup_rules(rules),
+                "chrome_mon": chrome_display,
+                "last_event": event,
+            }));
+        };
+
+        // Step 1: Postload
+        record_step(
+            &mut trace_steps,
+            &wm,
+            &monitor_cache,
+            &rules,
+            dumped_valid,
+            chrome_mon,
+            "Postload",
+        );
+
+        // Step 2: DumpState (komorebi.state.json strips workspace_config = None)
+        let saved_json = serde_json::to_string(&State::from(&wm))?;
+        let saved_state: State = serde_json::from_str(&saved_json)?;
+        dumped_valid = true;
+        record_step(
+            &mut trace_steps,
+            &wm,
+            &monitor_cache,
+            &rules,
+            dumped_valid,
+            chrome_mon,
+            "DumpState",
+        );
+
+        // Step 3: ApplyState on quick restart (MUST preserve workspace_config on both monitors)
+        wm.apply_state(saved_state);
+        dumped_valid = false;
+        assert!(wm.monitors()[0].workspaces()[0].workspace_config.is_some());
+        assert!(wm.monitors()[1].workspaces()[0].workspace_config.is_some());
+        record_step(
+            &mut trace_steps,
+            &wm,
+            &monitor_cache,
+            &rules,
+            dumped_valid,
+            chrome_mon,
+            "ApplyState",
+        );
+
+        // Step 4: Disconnect Display 1 (SERIAL-DISPLAY-1 at slot 0)
+        cache_disconnected_monitor(
+            &mut monitor_cache,
+            "SERIAL-DISPLAY-1".to_string(),
+            &wm.monitors()[0],
+        );
+        reconcile_workspace_matching_rules(&mut rules, &[0]);
+        finalize_monitor_removal_state(&mut wm, &[0]);
+        assert_eq!(wm.monitors().len(), 1);
+        assert_eq!(rule_id_for(&rules, "WindowsTerminal.exe"), 0);
+        assert_eq!(rule_id_for(&rules, "chrome.exe"), 1);
+        record_step(
+            &mut trace_steps,
+            &wm,
+            &monitor_cache,
+            &rules,
+            dumped_valid,
+            chrome_mon,
+            "Disconnect1",
+        );
+
+        // Step 5: Reconnect Display 1 at preferred slot 0 -> Chrome rule shifts 0 -> 1 AND D1 rules restore!
+        let pre_add = snapshot_monitor_identities(wm.monitors());
+        let restored_d1 = monitor_cache
+            .get("SERIAL-DISPLAY-1")
+            .ok_or("missing cached D1")?
+            .clone();
+        wm.monitors_mut().push_front(restored_d1);
+        reindex_workspace_matching_rules_after_addition(&mut rules, &pre_add, wm.monitors());
+        let d1_ws0 = wm.monitors()[0].workspaces()[0].clone();
+        restore_workspace_rules_for_slot(&mut rules, 0, 0, &d1_ws0);
+        assert_eq!(rule_id_for(&rules, "WindowsTerminal.exe"), 1);
+        assert_eq!(rule_id_for(&rules, "chrome.exe"), 2);
+        assert!(!has_dup_rules(&rules));
+        // Chrome rule target is wm.monitors()[1] (Display 2), NEVER Display 1!
+        assert_eq!(wm.monitors()[rule_id_for(&rules, "chrome.exe") - 1].id, 202);
+        record_step(
+            &mut trace_steps,
+            &wm,
+            &monitor_cache,
+            &rules,
+            dumped_valid,
+            chrome_mon,
+            "Reconnect1",
+        );
+
+        // Step 6: Disconnect Display 2 (SERIAL-DISPLAY-2 at slot 1) -> Chrome temporarily lands on Display 1
+        cache_disconnected_monitor(
+            &mut monitor_cache,
+            "SERIAL-DISPLAY-2".to_string(),
+            &wm.monitors()[1],
+        );
+        reconcile_workspace_matching_rules(&mut rules, &[1]);
+        finalize_monitor_removal_state(&mut wm, &[1]);
+        chrome_mon = 1;
+        record_step(
+            &mut trace_steps,
+            &wm,
+            &monitor_cache,
+            &rules,
+            dumped_valid,
+            chrome_mon,
+            "Disconnect2",
+        );
+
+        // Step 7: Reconnect Display 2 at slot 1 -> rules restored cleanly
+        let pre_add2 = snapshot_monitor_identities(wm.monitors());
+        let restored_d2 = monitor_cache
+            .get("SERIAL-DISPLAY-2")
+            .ok_or("missing cached D2")?
+            .clone();
+        wm.monitors_mut().push_back(restored_d2);
+        reindex_workspace_matching_rules_after_addition(&mut rules, &pre_add2, wm.monitors());
+        let d2_ws0 = wm.monitors()[1].workspaces()[0].clone();
+        restore_workspace_rules_for_slot(&mut rules, 1, 0, &d2_ws0);
+        assert_eq!(rule_id_for(&rules, "WindowsTerminal.exe"), 1);
+        assert_eq!(rule_id_for(&rules, "chrome.exe"), 2);
+        assert!(!has_dup_rules(&rules));
+        record_step(
+            &mut trace_steps,
+            &wm,
+            &monitor_cache,
+            &rules,
+            dumped_valid,
+            chrome_mon,
+            "Reconnect2",
+        );
+
+        // Step 8: EnforceRules moves Chrome from Display 1 back to its owner Display 2!
+        let target_idx = rule_id_for(&rules, "chrome.exe") - 1;
+        let target_display = if wm.monitors()[target_idx].id == 101 {
+            1
+        } else {
+            2
+        };
+        assert_eq!(target_display, 2);
+        chrome_mon = target_display;
+        record_step(
+            &mut trace_steps,
+            &wm,
+            &monitor_cache,
+            &rules,
+            dumped_valid,
+            chrome_mon,
+            "EnforceRules",
+        );
+
+        if let Ok(trace_path) = std::env::var("KOMOREBI_TRACE_OUT") {
+            let json = serde_json::to_string_pretty(&trace_steps)?;
+            std::fs::write(trace_path, json)?;
+        }
+
+        drop(wm);
+        let _ = std::fs::remove_file(sock_path);
+        Ok(())
     }
 }

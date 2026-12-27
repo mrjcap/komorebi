@@ -53,12 +53,23 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Download pinned tla2tools.jar v1.7.4
+        shell: bash
+        run: |
+          mkdir -p "$HOME/.tla"
+          curl -fsSL -o "$HOME/.tla/tla2tools.jar" \
+            "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
       - name: Clippy (-D warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Workspace unit, deadlock_detection & counterexample replay tests
+      - name: Workspace unit, deadlock_detection, counterexample replays & TLA+ trace validation
         run: |
           cargo test --workspace
           cargo test -p komorebi --features deadlock_detection
           python spec/verify.py --replay-bug
+          python spec/verify.py --trace-validate
       - name: Live UDS IPC & compiled komorebic CLI E2E contract parity
         run: python spec/verify.py --e2e

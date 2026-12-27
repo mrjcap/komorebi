@@ -135,6 +135,61 @@ impl EnforceWorkspaceRuleOp {
     }
 }
 
+/// Exhaustively merges a restored `komorebi.state.json` workspace with the freshly loaded
+/// static-config workspace. Destructuring without `..` turns forgotten `#[serde(skip)]` or
+/// `State::from`-stripped fields into compile-time errors.
+fn merge_restored_workspace(current: Workspace, restored: Workspace) -> Workspace {
+    let Workspace {
+        // Config-owned / non-serialized fields preserved from StaticConfig::postload
+        container_padding,
+        workspace_padding,
+        layout_options,
+        workspace_config: current_workspace_config,
+        globals,
+        layout_defaults_cache,
+        // Runtime / state-restored fields taken from `restored`
+        name: _,
+        containers: _,
+        monocle_container: _,
+        monocle_container_restore_idx: _,
+        maximized_window: _,
+        maximized_window_restore_idx: _,
+        floating_windows: _,
+        layout: _,
+        layout_rules: _,
+        layout_options_rules: _,
+        work_area_offset_rules: _,
+        layout_flip: _,
+        latest_layout: _,
+        resize_dimensions: _,
+        tile: _,
+        work_area_offset: _,
+        apply_window_based_work_area_offset: _,
+        window_container_behaviour: _,
+        window_container_behaviour_rules: _,
+        float_override: _,
+        layer: _,
+        floating_layer_behaviour: _,
+        wallpaper: _,
+        preselected_container_idx: _,
+        promotion_swap_container_idx: _,
+        initial_window_placement_rules: _,
+        scrolling: _,
+        floating_window_rects: _,
+    } = current;
+
+    let mut merged = restored;
+    merged.container_padding = container_padding;
+    merged.workspace_padding = workspace_padding;
+    merged.layout_options = layout_options;
+    if merged.workspace_config.is_none() {
+        merged.workspace_config = current_workspace_config;
+    }
+    merged.globals = globals;
+    merged.layout_defaults_cache = layout_defaults_cache;
+    merged
+}
+
 impl WindowManager {
     #[tracing::instrument]
     pub fn new(
@@ -260,27 +315,8 @@ impl WindowManager {
                     {
                         if let Some(state_workspace) = state_monitor.workspaces().get(workspace_idx)
                         {
-                            // Preserve static-config and non-serialized fields stripped by State::from
-                            // so quick restarts do not lose workspace_rules on subsequent monitor
-                            // disconnect/reconnect cycles or wipe padding/layout defaults.
-                            let container_padding = workspace.container_padding;
-                            let workspace_padding = workspace.workspace_padding;
-                            let layout_options = workspace.layout_options;
-                            let workspace_config = workspace.workspace_config.take();
-                            let globals = workspace.globals;
-                            let layout_defaults_cache =
-                                std::mem::take(&mut workspace.layout_defaults_cache);
-
-                            *workspace = state_workspace.clone();
-
-                            workspace.container_padding = container_padding;
-                            workspace.workspace_padding = workspace_padding;
-                            workspace.layout_options = layout_options;
-                            if workspace.workspace_config.is_none() {
-                                workspace.workspace_config = workspace_config;
-                            }
-                            workspace.globals = globals;
-                            workspace.layout_defaults_cache = layout_defaults_cache;
+                            let current = std::mem::take(workspace);
+                            *workspace = merge_restored_workspace(current, state_workspace.clone());
 
                             if state_monitor.focused_workspace_idx() == workspace_idx {
                                 focused_workspace = workspace_idx;

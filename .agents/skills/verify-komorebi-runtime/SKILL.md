@@ -22,7 +22,7 @@ description: >-
 Run from repository root:
 
 ```powershell
-# Full verification pipeline (TLC2 v1.7.4 + statechart + code guards + replays + E2E + drift)
+# Full verification pipeline (TLC2 v1.7.4 + statechart + code guards + replays + trace validation + E2E + drift)
 python spec/verify.py --all
 
 # Individual layers
@@ -30,6 +30,7 @@ python spec/verify.py --tlc
 python spec/verify.py --statechart
 python spec/verify.py --verify-code
 python spec/verify.py --replay-bug
+python spec/verify.py --trace-validate
 python spec/verify.py --e2e
 python spec/verify.py --drift
 ```
@@ -49,7 +50,7 @@ python spec/verify.py --drift
    line-1 malformed JSON fail-stop without panic), comparing live CLI output byte-for-byte
    against committed schemas.
 4. **Formal TLA+ Subsystems (`spec/`):**
-   - `MonitorHotplugReconciliation.tla` (7,142 states): focus identity, display-identity
+   - `MonitorHotplugReconciliation.tla` (7,143 states): focus identity, display-identity
      verification, separate lock/suspend pause causes, rule reindexing.
    - `SubscriberCommandProtocol.tla` (4,003 states): UDS batch pause progress, fail-stop
      query replies, option coherence, live-socket TOCTOU, write isolation, pipe eviction.
@@ -60,6 +61,11 @@ python spec/verify.py --drift
    - `AnimationAndWorkspaceLifecycle.tla` (427 states): cancel cleanup & underflow guard,
      slot ownership through landing, PRESELECT append guard, monocle-maximize sibling
      visibility, duplicate workspace rule deduplication.
+   - `StatePersistenceAndHotplug.tla` (15 states + 8/8 TLC behavioral Rust trace validation):
+     4-store composition across `StaticConfig`, live `WindowManager`, stripped `komorebi.state.json`,
+     and `monitor_cache`.
+   - `Win32BorderLifecycle.tla` (24 states): non-FIFO Win32 `SWP_ASYNCWINDOWPOS` vs.
+     `WM_INVALIDATE` paint ordering and `Arc<Border>` vs. stack `Box::from_raw` teardown.
 
 ## Teardown & Residue Invariants
 
