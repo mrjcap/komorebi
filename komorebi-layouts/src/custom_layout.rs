@@ -180,13 +180,23 @@ impl CustomLayout {
         count_map
     }
 
+    #[inline]
+    fn column_capacity(column: &Column) -> Option<usize> {
+        match column {
+            Column::Primary(_) | Column::Secondary(None) => Some(1),
+            Column::Secondary(Some(split)) => Some(match split {
+                ColumnSplitWithCapacity::Vertical(n) | ColumnSplitWithCapacity::Horizontal(n) => *n,
+            }),
+            Column::Tertiary(_) => None,
+        }
+    }
+
     #[must_use]
     pub fn first_container_idx(&self, col_idx: usize) -> usize {
-        let count_map = self.column_container_counts();
         let mut container_idx_accumulator = 0;
 
-        for i in 0..col_idx {
-            if let Some(n) = count_map.get(&i) {
+        for column in self.iter().take(col_idx) {
+            if let Some(n) = Self::column_capacity(column) {
                 container_idx_accumulator += n;
             }
         }
@@ -196,26 +206,19 @@ impl CustomLayout {
 
     #[must_use]
     pub fn column_for_container_idx(&self, idx: usize) -> usize {
-        let count_map = self.column_container_counts();
         let mut container_idx_accumulator = 0;
 
-        // always -1 because we don't insert the tertiary column in the count_map
-        for i in 0..self.len() - 1 {
-            if let Some(n) = count_map.get(&i) {
+        // always -1 because the final tertiary column absorbs all remaining containers
+        for (i, column) in self.iter().enumerate().take(self.len().saturating_sub(1)) {
+            if let Some(n) = Self::column_capacity(column) {
                 container_idx_accumulator += n;
 
-                // The accumulator becomes greater than the window container index
-                // for the first time when we reach a column that contains that
-                // window container index
                 if container_idx_accumulator > idx {
                     return i;
                 }
             }
         }
 
-        // If the accumulator never reaches a point where it is greater than the
-        // window container index, then the only remaining possibility is the
-        // final tertiary column
         self.len() - 1
     }
 

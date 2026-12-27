@@ -14,7 +14,10 @@ use eframe::egui::Vec2;
 use eframe::egui::text::LayoutJob;
 use serde::Deserialize;
 use serde::Serialize;
+use std::cell::Cell;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
 use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager;
 use windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus;
 
@@ -37,11 +40,22 @@ impl From<MediaConfig> for Media {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct CachedMediaSnapshot {
+    has_session: bool,
+    output: String,
+    is_playing: bool,
+    is_previous_enabled: bool,
+    is_next_enabled: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Media {
     pub enable: bool,
     pub display: MediaDisplayFormat,
     pub session_manager: GlobalSystemMediaTransportControlsSessionManager,
+    cached: CachedMediaSnapshot,
+    last_refreshed: Cell<Option<Instant>>,
 }
 
 impl Media {
@@ -53,7 +67,71 @@ impl Media {
                 .unwrap()
                 .join()
                 .unwrap(),
+            cached: CachedMediaSnapshot::default(),
+            last_refreshed: Cell::new(None),
         }
+    }
+
+    /// Refresh cached WinRT SMTC state at most once per 500ms (or immediately when invalidated
+    /// after a user control click), avoiding 5 blocking COM IPC calls on every 60-240Hz frame.
+    fn refresh_if_stale(&mut self, need_controls: bool) {
+        const REFRESH_INTERVAL: Duration = Duration::from_millis(500);
+        if self
+            .last_refreshed
+            .get()
+            .is_some_and(|t| t.elapsed() < REFRESH_INTERVAL)
+        {
+            return;
+        }
+        self.last_refreshed.set(Some(Instant::now()));
+
+        let Ok(session) = self.session_manager.GetCurrentSession() else {
+            self.cached = CachedMediaSnapshot::default();
+            return;
+        };
+
+        let mut output = String::new();
+        if let Ok(operation) = session.TryGetMediaPropertiesAsync()
+            && let Ok(properties) = operation.join()
+            && let (Ok(artist), Ok(title)) = (properties.Artist(), properties.Title())
+        {
+            output = if artist.is_empty() {
+                format!("{title}")
+            } else if title.is_empty() {
+                format!("{artist}")
+            } else {
+                format!("{artist} - {title}")
+            };
+        }
+
+        let (is_playing, is_previous_enabled, is_next_enabled) = if need_controls {
+            if let Ok(info) = session.GetPlaybackInfo() {
+                let playing = info.PlaybackStatus().is_ok_and(|s| {
+                    s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing
+                });
+                let (prev, next) = if let Ok(controls) = info.Controls() {
+                    (
+                        controls.IsPreviousEnabled().unwrap_or(false),
+                        controls.IsNextEnabled().unwrap_or(false),
+                    )
+                } else {
+                    (false, false)
+                };
+                (playing, prev, next)
+            } else {
+                (false, false, false)
+            }
+        } else {
+            (false, false, false)
+        };
+
+        self.cached = CachedMediaSnapshot {
+            has_session: true,
+            output,
+            is_playing,
+            is_previous_enabled,
+            is_next_enabled,
+        };
     }
 
     pub fn toggle(&self) {
@@ -62,6 +140,7 @@ impl Media {
         {
             op.join().unwrap_or_default();
         }
+        self.last_refreshed.set(None);
     }
 
     pub fn previous(&self) {
@@ -70,6 +149,7 @@ impl Media {
         {
             op.join().unwrap_or_default();
         }
+        self.last_refreshed.set(None);
     }
 
     pub fn next(&self) {
@@ -78,75 +158,13 @@ impl Media {
         {
             op.join().unwrap_or_default();
         }
-    }
-
-    fn is_playing(&self) -> bool {
-        if let Ok(session) = self.session_manager.GetCurrentSession()
-            && let Ok(info) = session.GetPlaybackInfo()
-            && let Ok(status) = info.PlaybackStatus()
-        {
-            return status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
-        }
-        false
-    }
-
-    fn is_previous_enabled(&self) -> bool {
-        if let Ok(session) = self.session_manager.GetCurrentSession()
-            && let Ok(info) = session.GetPlaybackInfo()
-            && let Ok(controls) = info.Controls()
-            && let Ok(enabled) = controls.IsPreviousEnabled()
-        {
-            return enabled;
-        }
-        false
-    }
-
-    fn is_next_enabled(&self) -> bool {
-        if let Ok(session) = self.session_manager.GetCurrentSession()
-            && let Ok(info) = session.GetPlaybackInfo()
-            && let Ok(controls) = info.Controls()
-            && let Ok(enabled) = controls.IsNextEnabled()
-        {
-            return enabled;
-        }
-        false
-    }
-
-    fn has_session(&self) -> bool {
-        self.session_manager.GetCurrentSession().is_ok()
-    }
-
-    fn output(&mut self) -> String {
-        if let Ok(session) = self.session_manager.GetCurrentSession()
-            && let Ok(operation) = session.TryGetMediaPropertiesAsync()
-            && let Ok(properties) = operation.join()
-            && let (Ok(artist), Ok(title)) = (properties.Artist(), properties.Title())
-        {
-            if artist.is_empty() {
-                return format!("{title}");
-            }
-
-            if title.is_empty() {
-                return format!("{artist}");
-            }
-
-            return format!("{artist} - {title}");
-        }
-
-        String::new()
+        self.last_refreshed.set(None);
     }
 }
 
 impl BarWidget for Media {
     fn render(&mut self, ctx: &Context, ui: &mut Ui, config: &mut RenderConfig) {
         if self.enable {
-            // Don't render if there's no active media session
-            if !self.has_session() {
-                return;
-            }
-
-            let output = self.output();
-
             let show_icon = matches!(
                 self.display,
                 MediaDisplayFormat::Icon
@@ -168,6 +186,15 @@ impl BarWidget for Media {
                     | MediaDisplayFormat::TextAndControls
                     | MediaDisplayFormat::Full
             );
+
+            self.refresh_if_stale(show_controls);
+
+            // Don't render if there's no active media session
+            if !self.cached.has_session {
+                return;
+            }
+
+            let output = self.cached.output.clone();
 
             // Don't render if there's no media info and we're not showing controls-only
             if output.is_empty() && !show_controls {
@@ -203,9 +230,9 @@ impl BarWidget for Media {
                 );
             }
 
-            let is_playing = self.is_playing();
-            let is_previous_enabled = self.is_previous_enabled();
-            let is_next_enabled = self.is_next_enabled();
+            let is_playing = self.cached.is_playing;
+            let is_previous_enabled = self.cached.is_previous_enabled;
+            let is_next_enabled = self.cached.is_next_enabled;
             let disabled_color = text_color.gamma_multiply(0.5);
             let is_reversed = matches!(config.alignment, Some(Alignment::Right));
 

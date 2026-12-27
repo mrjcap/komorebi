@@ -299,9 +299,19 @@ pub trait Lockable {
 pub fn current_virtual_desktop() -> Option<Vec<u8>> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
 
-    // This is the path on Windows 10
-    let mut current = hkcu
-        .open_subkey(format!(
+    let read_win11 = || {
+        hkcu.open_subkey(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops")
+            .ok()
+            .and_then(
+                |desktops| match desktops.get_raw_value("CurrentVirtualDesktop") {
+                    Ok(current) => Option::from(current.bytes),
+                    Err(_) => None,
+                },
+            )
+    };
+
+    let read_win10 = || {
+        hkcu.open_subkey(format!(
             r#"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SessionInfo\{}\VirtualDesktops"#,
             SESSION_ID.load(Ordering::SeqCst)
         ))
@@ -311,20 +321,16 @@ pub fn current_virtual_desktop() -> Option<Vec<u8>> {
                 Ok(current) => Option::from(current.bytes),
                 Err(_) => None,
             },
-        );
+        )
+    };
 
-    // This is the path on Windows 11
-    if current.is_none() {
-        current = hkcu
-            .open_subkey(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops")
-            .ok()
-            .and_then(
-                |desktops| match desktops.get_raw_value("CurrentVirtualDesktop") {
-                    Ok(current) => Option::from(current.bytes),
-                    Err(_) => None,
-                },
-            );
-    }
+    // Check the OS-appropriate registry path first so Windows 11 avoids a guaranteed failed
+    // SessionInfo key open + String allocation on every event/command.
+    let current = if *WINDOWS_11 {
+        read_win11().or_else(read_win10)
+    } else {
+        read_win10().or_else(read_win11)
+    };
 
     // For Win10 users that do not use virtual desktops, the CurrentVirtualDesktop value will not
     // exist until one has been created in the task view
@@ -336,7 +342,7 @@ pub fn current_virtual_desktop() -> Option<Vec<u8>> {
     // the latter case, if the user desires this validation after initiating the task view, komorebi
     // should be restarted, and then when this // fn runs again for the first time, it will pick up
     // the value of CurrentVirtualDesktop and validate against it accordingly
-    current.map(|current| current.to_vec())
+    current.map(std::borrow::Cow::into_owned)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -1801,7 +1801,8 @@ fn populate_option(
         if matches!(
             entry.identifier.matching_strategy,
             Some(MatchingStrategy::Regex)
-        ) {
+        ) && !regex_identifiers.contains_key(&entry.identifier.id)
+        {
             let re = Regex::new(&entry.identifier.id)?;
             regex_identifiers.insert(entry.identifier.id.clone(), re);
         }
@@ -1815,26 +1816,42 @@ fn populate_rules(
     identifiers: &mut Vec<MatchingRule>,
     regex_identifiers: &mut HashMap<String, Regex>,
 ) -> eyre::Result<()> {
+    // Normalize strategy defaults BEFORE deduplicating and use a HashSet for O(N) dedup so
+    // repeated config reloads never leak duplicate rules or recompile cached regexes.
+    let mut existing: std::collections::HashSet<MatchingRule> =
+        identifiers.iter().cloned().collect();
+
     for matching_rule in matching_rules {
-        if !identifiers.contains(matching_rule) {
+        match matching_rule {
+            MatchingRule::Simple(simple) => {
+                if simple.matching_strategy.is_none() {
+                    simple.matching_strategy = Option::from(MatchingStrategy::Legacy);
+                }
+            }
+            MatchingRule::Composite(composite) => {
+                for rule in composite {
+                    if rule.matching_strategy.is_none() {
+                        rule.matching_strategy = Option::from(MatchingStrategy::Legacy);
+                    }
+                }
+            }
+        }
+
+        if existing.insert(matching_rule.clone()) {
             match matching_rule {
                 MatchingRule::Simple(simple) => {
-                    if simple.matching_strategy.is_none() {
-                        simple.matching_strategy = Option::from(MatchingStrategy::Legacy);
-                    }
-
-                    if matches!(simple.matching_strategy, Some(MatchingStrategy::Regex)) {
+                    if matches!(simple.matching_strategy, Some(MatchingStrategy::Regex))
+                        && !regex_identifiers.contains_key(&simple.id)
+                    {
                         let re = Regex::new(&simple.id)?;
                         regex_identifiers.insert(simple.id.clone(), re);
                     }
                 }
                 MatchingRule::Composite(composite) => {
                     for rule in composite {
-                        if rule.matching_strategy.is_none() {
-                            rule.matching_strategy = Option::from(MatchingStrategy::Legacy);
-                        }
-
-                        if matches!(rule.matching_strategy, Some(MatchingStrategy::Regex)) {
+                        if matches!(rule.matching_strategy, Some(MatchingStrategy::Regex))
+                            && !regex_identifiers.contains_key(&rule.id)
+                        {
                             let re = Regex::new(&rule.id)?;
                             regex_identifiers.insert(rule.id.clone(), re);
                         }
@@ -2051,5 +2068,34 @@ mod tests {
         #[allow(deprecated)]
         let custom_layout_rules = config.custom_layout_rules;
         assert_eq!(custom_layout_rules, None);
+    }
+
+    #[test]
+    fn populate_rules_deduplicates_across_reloads() {
+        use super::populate_rules;
+        use crate::ApplicationIdentifier;
+        use crate::IdWithIdentifier;
+        use crate::MatchingRule;
+        use std::collections::HashMap;
+
+        let base_rules: Vec<MatchingRule> = (0..427)
+            .map(|i| {
+                MatchingRule::Simple(IdWithIdentifier {
+                    kind: ApplicationIdentifier::Exe,
+                    id: format!("app_{i}.exe"),
+                    matching_strategy: None,
+                })
+            })
+            .collect();
+
+        let mut identifiers = Vec::new();
+        let mut regexes = HashMap::new();
+
+        for _ in 0..5 {
+            let mut incoming = base_rules.clone();
+            populate_rules(&mut incoming, &mut identifiers, &mut regexes).unwrap();
+        }
+
+        assert_eq!(identifiers.len(), 427);
     }
 }

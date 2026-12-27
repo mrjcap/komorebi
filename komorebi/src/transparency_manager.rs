@@ -47,8 +47,21 @@ pub struct Notification;
 static CHANNEL: OnceLock<(Sender<Notification>, Receiver<Notification>)> = OnceLock::new();
 
 pub fn known_hwnds() -> Vec<isize> {
+    if !HAS_KNOWN_HWNDS.load(Ordering::Acquire) {
+        return Vec::new();
+    }
     let known = KNOWN_HWNDS.get_or_init(|| Mutex::new(Vec::new())).lock();
     known.iter().copied().collect()
+}
+
+pub fn contains_known_hwnd(hwnd: isize) -> bool {
+    if !HAS_KNOWN_HWNDS.load(Ordering::Acquire) {
+        return false;
+    }
+    KNOWN_HWNDS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .contains(&hwnd)
 }
 
 pub fn channel() -> &'static (Sender<Notification>, Receiver<Notification>) {
@@ -98,12 +111,16 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
     let receiver = event_rx();
     let _ = event_tx().try_send(Notification);
 
+    let mut applied_transparent: std::collections::HashSet<isize> =
+        std::collections::HashSet::new();
+
     'receiver: for _ in receiver {
         let _busy = TransparencyWorkerBusyGuard::acquire();
         let known_hwnds = KNOWN_HWNDS.get_or_init(|| Mutex::new(Vec::new()));
         if !TRANSPARENCY_ENABLED.load_consume() {
             let drained: Vec<isize> = known_hwnds.lock().drain(..).collect();
             HAS_KNOWN_HWNDS.store(false, Ordering::Release);
+            applied_transparent.clear();
             for hwnd in drained {
                 if let Err(error) = Window::from(hwnd).opaque() {
                     tracing::error!("failed to make window {hwnd} opaque: {error}")
@@ -113,152 +130,152 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
             continue 'receiver;
         }
 
-        // Check the wm state every time we receive a notification, then re-verify
-        // TRANSPARENCY_ENABLED under wm.lock() before clearing KNOWN_HWNDS or applying.
-        let state = wm.lock();
-        if !TRANSPARENCY_ENABLED.load_consume() {
-            drop(state);
-            let drained: Vec<isize> = known_hwnds.lock().drain(..).collect();
-            HAS_KNOWN_HWNDS.store(false, Ordering::Release);
-            for hwnd in drained {
-                if let Err(error) = Window::from(hwnd).opaque() {
-                    tracing::error!("failed to make window {hwnd} opaque: {error}")
+        // Snapshot minimal transparency decisions under a brief `wm.lock()`, then drop `wm.lock()`
+        // before performing any cross-process Win32/layered-window mutations.
+        let mut target_transparent: Vec<isize> = Vec::new();
+        let mut target_opaque: Vec<isize> = Vec::new();
+        let mut next_known_hwnds: Vec<isize> = Vec::new();
+
+        {
+            let state = wm.lock();
+            if !TRANSPARENCY_ENABLED.load_consume() {
+                drop(state);
+                let drained: Vec<isize> = known_hwnds.lock().drain(..).collect();
+                HAS_KNOWN_HWNDS.store(false, Ordering::Release);
+                applied_transparent.clear();
+                for hwnd in drained {
+                    if let Err(error) = Window::from(hwnd).opaque() {
+                        tracing::error!("failed to make window {hwnd} opaque: {error}")
+                    }
                 }
+                continue 'receiver;
             }
-            continue 'receiver;
-        }
 
-        known_hwnds.lock().clear();
-        HAS_KNOWN_HWNDS.store(true, Ordering::Release);
+            let focused_monitor_idx = state.focused_monitor_idx();
+            let foreground_hwnd = WindowsApi::foreground_window().unwrap_or_default();
+            let is_maximized = WindowsApi::is_zoomed(foreground_hwnd);
 
-        let focused_monitor_idx = state.focused_monitor_idx();
+            'monitors: for (monitor_idx, m) in state.monitors.elements().iter().enumerate() {
+                let focused_workspace_idx = m.focused_workspace_idx();
 
-        'monitors: for (monitor_idx, m) in state.monitors.elements().iter().enumerate() {
-            let focused_workspace_idx = m.focused_workspace_idx();
-
-            'workspaces: for (workspace_idx, ws) in m.workspaces().iter().enumerate() {
-                // Only operate on the focused workspace of each monitor
-                // Workspaces with tiling disabled don't have transparent windows
-                if !ws.tile || workspace_idx != focused_workspace_idx {
-                    for window in ws.visible_windows().iter().flatten() {
-                        if let Err(error) = window.opaque() {
-                            let hwnd = window.hwnd;
-                            tracing::error!("failed to make window {hwnd} opaque: {error}")
+                for (workspace_idx, ws) in m.workspaces().iter().enumerate() {
+                    if !ws.tile || workspace_idx != focused_workspace_idx {
+                        for window in ws.visible_windows().iter().flatten() {
+                            if applied_transparent.contains(&window.hwnd) {
+                                target_opaque.push(window.hwnd);
+                            }
                         }
+                        continue;
                     }
 
-                    continue 'workspaces;
-                }
-
-                // Monocle container is never transparent
-                if let Some(monocle) = &ws.monocle_container {
-                    if let Some(window) = monocle.focused_window() {
-                        if monitor_idx == focused_monitor_idx {
-                            if let Err(error) = window.opaque() {
-                                let hwnd = window.hwnd;
-                                tracing::error!(
-                                    "failed to make monocle window {hwnd} opaque: {error}"
-                                )
+                    if let Some(monocle) = &ws.monocle_container {
+                        if let Some(window) = monocle.focused_window() {
+                            if monitor_idx == focused_monitor_idx {
+                                if applied_transparent.contains(&window.hwnd) {
+                                    target_opaque.push(window.hwnd);
+                                }
+                            } else {
+                                target_transparent.push(window.hwnd);
+                                next_known_hwnds.push(window.hwnd);
                             }
-                        } else if let Err(error) = window.transparent() {
-                            let hwnd = window.hwnd;
-                            tracing::error!(
-                                "failed to make monocle window {hwnd} transparent: {error}"
-                            )
+                        }
+                        continue 'monitors;
+                    }
+
+                    if is_maximized {
+                        if applied_transparent.contains(&foreground_hwnd) {
+                            target_opaque.push(foreground_hwnd);
+                        }
+                        continue 'monitors;
+                    }
+
+                    for (idx, c) in ws.containers().iter().enumerate() {
+                        let focused_window_idx = c.focused_window_idx();
+                        if idx != ws.focused_container_idx() || monitor_idx != focused_monitor_idx {
+                            for (window_idx, window) in c.windows().iter().enumerate() {
+                                if window_idx == focused_window_idx {
+                                    target_transparent.push(window.hwnd);
+                                } else {
+                                    next_known_hwnds.push(window.hwnd);
+                                }
+                            }
                         } else {
-                            known_hwnds.lock().push(window.hwnd);
-                        }
-                    }
-
-                    continue 'monitors;
-                }
-
-                let foreground_hwnd = WindowsApi::foreground_window().unwrap_or_default();
-                let is_maximized = WindowsApi::is_zoomed(foreground_hwnd);
-
-                if is_maximized {
-                    if let Err(error) = Window::from(foreground_hwnd).opaque() {
-                        let hwnd = foreground_hwnd;
-                        tracing::error!("failed to make maximized window {hwnd} opaque: {error}")
-                    }
-
-                    continue 'monitors;
-                }
-
-                let transparency_blacklist = TRANSPARENCY_BLACKLIST.lock();
-                let regex_identifiers = REGEX_IDENTIFIERS.lock();
-
-                for (idx, c) in ws.containers().iter().enumerate() {
-                    // Update the transparency for all containers on this workspace
-
-                    // If the window is not focused on the current workspace, or isn't on the focused monitor
-                    // make it transparent
-                    #[allow(clippy::collapsible_else_if)]
-                    if idx != ws.focused_container_idx() || monitor_idx != focused_monitor_idx {
-                        let focused_window_idx = c.focused_window_idx();
-                        for (window_idx, window) in c.windows().iter().enumerate() {
-                            if window_idx == focused_window_idx {
-                                let mut should_make_transparent = true;
-                                if !transparency_blacklist.is_empty()
-                                    && let (Ok(title), Ok(exe_name), Ok(class), Ok(path)) = (
-                                        window.title(),
-                                        window.exe(),
-                                        window.class(),
-                                        window.path(),
-                                    )
-                                {
-                                    let is_blacklisted = should_act(
-                                        &title,
-                                        &exe_name,
-                                        &class,
-                                        &path,
-                                        &transparency_blacklist,
-                                        &regex_identifiers,
-                                    )
-                                    .is_some();
-
-                                    should_make_transparent = !is_blacklisted;
-                                }
-
-                                if should_make_transparent {
-                                    match window.transparent() {
-                                        Err(error) => {
-                                            let hwnd = foreground_hwnd;
-                                            tracing::error!(
-                                                "failed to make unfocused window {hwnd} transparent: {error}"
-                                            )
-                                        }
-                                        Ok(..) => {
-                                            known_hwnds.lock().push(window.hwnd);
-                                        }
-                                    }
-                                }
-                            } else {
-                                // just in case, this is useful when people are clicking around
-                                // on unfocused stackbar tabs
-                                known_hwnds.lock().push(window.hwnd);
-                            }
-                        }
-                    // Otherwise, make it opaque
-                    } else {
-                        let focused_window_idx = c.focused_window_idx();
-                        for (window_idx, window) in c.windows().iter().enumerate() {
-                            if window_idx != focused_window_idx {
-                                known_hwnds.lock().push(window.hwnd);
-                            } else {
-                                if let Err(error) =
-                                    c.focused_window().copied().unwrap_or_default().opaque()
-                                {
-                                    let hwnd = foreground_hwnd;
-                                    tracing::error!(
-                                        "failed to make focused window {hwnd} opaque: {error}"
-                                    )
+                            for (window_idx, window) in c.windows().iter().enumerate() {
+                                if window_idx != focused_window_idx {
+                                    next_known_hwnds.push(window.hwnd);
+                                } else if applied_transparent.contains(&window.hwnd) {
+                                    target_opaque.push(window.hwnd);
                                 }
                             }
                         }
-                    };
+                    }
                 }
             }
+        }
+
+        // Apply blacklist filtering and Win32 transparency mutations off `wm.lock()`, diffing
+        // against `applied_transparent` so unchanged windows incur zero Win32 syscalls/animations.
+        let mut next_applied: std::collections::HashSet<isize> =
+            std::collections::HashSet::with_capacity(target_transparent.len());
+
+        let has_blacklist = !TRANSPARENCY_BLACKLIST.lock().is_empty();
+        for hwnd in target_transparent {
+            let mut should_make_transparent = true;
+            if has_blacklist {
+                let window = Window::from(hwnd);
+                if let (Ok(title), Ok((exe_name, path)), Ok(class)) =
+                    (window.title(), window.exe_and_path(), window.class())
+                {
+                    let transparency_blacklist = TRANSPARENCY_BLACKLIST.lock();
+                    let regex_identifiers = REGEX_IDENTIFIERS.lock();
+                    let is_blacklisted = should_act(
+                        &title,
+                        &exe_name,
+                        &class,
+                        &path,
+                        &transparency_blacklist,
+                        &regex_identifiers,
+                    )
+                    .is_some();
+                    should_make_transparent = !is_blacklisted;
+                }
+            }
+
+            if should_make_transparent {
+                if applied_transparent.contains(&hwnd) {
+                    next_applied.insert(hwnd);
+                    next_known_hwnds.push(hwnd);
+                } else {
+                    match Window::from(hwnd).transparent() {
+                        Err(error) => {
+                            tracing::error!(
+                                "failed to make unfocused window {hwnd} transparent: {error}"
+                            )
+                        }
+                        Ok(..) => {
+                            next_applied.insert(hwnd);
+                            next_known_hwnds.push(hwnd);
+                        }
+                    }
+                }
+            } else if applied_transparent.contains(&hwnd) {
+                target_opaque.push(hwnd);
+            }
+        }
+
+        for hwnd in target_opaque {
+            if !next_applied.contains(&hwnd)
+                && let Err(error) = Window::from(hwnd).opaque()
+            {
+                tracing::error!("failed to make window {hwnd} opaque: {error}");
+            }
+        }
+
+        applied_transparent = next_applied;
+        {
+            let mut known = known_hwnds.lock();
+            *known = next_known_hwnds;
+            HAS_KNOWN_HWNDS.store(!known.is_empty(), Ordering::Release);
         }
     }
 

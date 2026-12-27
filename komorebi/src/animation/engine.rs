@@ -12,15 +12,10 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
-use super::ANIMATION_DURATION_GLOBAL;
+use super::ANIMATION_CONDVAR;
 use super::ANIMATION_FPS;
 use super::ANIMATION_MANAGER;
 use super::RenderDispatcher;
-
-/// How often to check whether an animation that was asked to stop has done so.
-/// An animation notices that it was cancelled once per frame, so waiting much
-/// longer than that only delays the animation that replaces it.
-const CANCEL_POLL_INTERVAL_MS: u64 = 4;
 
 struct KeySlotState {
     /// Monotonic generation assigned synchronously on the calling thread before
@@ -122,38 +117,31 @@ pub struct AnimationEngine;
 
 impl AnimationEngine {
     pub fn wait_for_all_animations() {
-        let max_duration = Duration::from_secs(20);
-        let spent_duration = Instant::now();
-
-        while ANIMATION_MANAGER.lock().count() > 0 {
-            if spent_duration.elapsed() >= max_duration {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut mgr = ANIMATION_MANAGER.lock();
+        while mgr.count() > 0 {
+            if ANIMATION_CONDVAR.wait_until(&mut mgr, deadline).timed_out() {
                 break;
             }
-
-            std::thread::sleep(Duration::from_millis(
-                ANIMATION_DURATION_GLOBAL.load(Ordering::SeqCst),
-            ));
         }
     }
 
     /// Returns true if the animation needs to continue
     pub fn cancel(animation_key: &str) -> bool {
+        let mut mgr = ANIMATION_MANAGER.lock();
         // should be more than 0
-        let cancel_idx = ANIMATION_MANAGER.lock().init_cancel(animation_key);
-        let max_duration = Duration::from_secs(5);
-        let spent_duration = Instant::now();
+        let cancel_idx = mgr.init_cancel(animation_key);
+        let deadline = Instant::now() + Duration::from_secs(5);
 
-        while ANIMATION_MANAGER.lock().in_progress(animation_key) {
-            if spent_duration.elapsed() >= max_duration {
-                ANIMATION_MANAGER.lock().end(animation_key);
+        while mgr.in_progress(animation_key) {
+            if ANIMATION_CONDVAR.wait_until(&mut mgr, deadline).timed_out() {
+                mgr.end(animation_key);
+                break;
             }
-
-            std::thread::sleep(Duration::from_millis(CANCEL_POLL_INTERVAL_MS));
         }
 
-        let latest_cancel_idx = ANIMATION_MANAGER.lock().latest_cancel_idx(animation_key);
-
-        ANIMATION_MANAGER.lock().end_cancel(animation_key);
+        let latest_cancel_idx = mgr.latest_cancel_idx(animation_key);
+        mgr.end_cancel(animation_key);
 
         latest_cancel_idx == cancel_idx
     }
@@ -290,19 +278,23 @@ impl AnimationEngine {
                 Self::finish(finished);
 
                 // wait for the frame to be presented
-                if pending
+                let paced_with_compositor = pending
                     .iter()
-                    .any(|(animation, _)| animation.dispatcher.paces_with_compositor())
-                {
+                    .any(|(animation, _)| animation.dispatcher.paces_with_compositor());
+                if paced_with_compositor {
                     unsafe {
                         let _ = windows::Win32::Graphics::Dwm::DwmFlush();
                     }
                 }
 
-                // then for the rest of the time the frame is meant to take
+                // then for the rest of the time the frame is meant to take; skip tiny sub-2ms
+                // sleeps after DwmFlush so Windows' 15.6ms timer granularity does not halve 60Hz FPS
                 let frame_time_elapsed = frame_start.elapsed();
                 if !pending.is_empty() && frame_time_elapsed < target_frame_time {
-                    std::thread::sleep(target_frame_time - frame_time_elapsed);
+                    let remainder = target_frame_time - frame_time_elapsed;
+                    if !paced_with_compositor || remainder >= Duration::from_millis(2) {
+                        std::thread::sleep(remainder);
+                    }
                 }
             }
 
@@ -846,5 +838,23 @@ mod tests {
             "superseded middle generation must never run: {recorded:?}"
         );
         assert!(recorded.iter().any(|e| e == "cancel first"));
+    }
+
+    #[test]
+    fn cancel_wakes_via_condvar_when_animation_ends() {
+        let key = "engine-test-condvar-cancel";
+        ANIMATION_MANAGER.lock().start(key);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(2));
+            ANIMATION_MANAGER.lock().end(key);
+        });
+        let t0 = Instant::now();
+        assert!(AnimationEngine::cancel(key));
+        let elapsed = t0.elapsed();
+        handle.join().unwrap();
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "cancel should wake promptly on condvar notify, took {elapsed:?}"
+        );
     }
 }

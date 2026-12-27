@@ -197,10 +197,17 @@ fn round_corners(pixels: &mut [u32], width: i32, height: i32, radius: i32) {
 /// half of its width less the offset. Over what is there, with the edges of the
 /// line smoothed.
 fn draw_border(pixels: &mut [u32], width: i32, height: i32, look: &BorderLook, margin: i32) {
+    if width <= 0 || height <= 0 {
+        return;
+    }
+
     let stroke = look.width as f32;
+    let half_stroke = stroke / 2.0 + 0.5;
     let inset = (look.width / 2 - look.offset) as f32;
-    let half_width = width as f32 / 2.0 - inset;
-    let half_height = height as f32 / 2.0 - inset;
+    let half_w_f = width as f32 / 2.0;
+    let half_h_f = height as f32 / 2.0;
+    let half_width = half_w_f - inset;
+    let half_height = half_h_f - inset;
     let radius = if look.rounded {
         8.0 + stroke / 2.0
     } else {
@@ -210,41 +217,153 @@ fn draw_border(pixels: &mut [u32], width: i32, height: i32, look: &BorderLook, m
     .min(half_height)
     .max(0.0);
 
+    let inner_w = half_width - radius;
+    let inner_h = half_height - radius;
+
     let red = (look.colour & 0xFF) as f32;
     let green = ((look.colour >> 8) & 0xFF) as f32;
     let blue = ((look.colour >> 16) & 0xFF) as f32;
+    let solid_pixel: u32 = 0xFF00_0000
+        | ((look.colour & 0xFF) << 16)
+        | (look.colour & 0xFF00)
+        | ((look.colour >> 16) & 0xFF);
+
+    #[inline(always)]
+    fn blend_pixel(below: u32, coverage: f32, red: f32, green: f32, blue: f32, solid: u32) -> u32 {
+        if coverage >= 1.0 {
+            return solid;
+        }
+        let keep = 1.0 - coverage;
+        let r = ((red * coverage + ((below >> 16) & 0xFF) as f32 * keep).round() as u32).min(255);
+        let g = ((green * coverage + ((below >> 8) & 0xFF) as f32 * keep).round() as u32).min(255);
+        let b = ((blue * coverage + (below & 0xFF) as f32 * keep).round() as u32).min(255);
+        let a = ((255.0 * coverage + (below >> 24) as f32 * keep).round() as u32).min(255);
+        (a << 24) | (r << 16) | (g << 8) | b
+    }
 
     // nothing of the line is further in than this
     let band = (margin + (stroke as i32) + 2).min(width).min(height);
+    let corner_band = ((inset + radius + half_stroke).ceil() as i32 + 1)
+        .max(band)
+        .min(width)
+        .min(height);
+    let w_usize = width as usize;
 
-    for y in 0..height {
-        for x in 0..width {
-            if x >= band && x < width - band && y >= band && y < height - band {
-                continue;
+    let x_flat_start = corner_band.min(width);
+    let x_flat_end = (width - corner_band).max(x_flat_start);
+    let y_mid_start = band.min(height);
+    let y_mid_end = (height - band).max(y_mid_start);
+
+    // Helper for arbitrary (x, y) using exact rounded-rect SDF with fast sqrt instead of libm hypot
+    let eval_pixel = |px_val: f32, py_val: f32, below: u32| -> Option<u32> {
+        let qx = px_val.max(0.0);
+        let qy = py_val.max(0.0);
+        let outside = if qx == 0.0 {
+            qy
+        } else if qy == 0.0 {
+            qx
+        } else {
+            (qx * qx + qy * qy).sqrt()
+        };
+        let distance = outside + px_val.max(py_val).min(0.0) - radius;
+        let coverage = (half_stroke - distance.abs()).clamp(0.0, 1.0);
+        if coverage <= 0.0 {
+            None
+        } else {
+            Some(blend_pixel(below, coverage, red, green, blue, solid_pixel))
+        }
+    };
+
+    // 1. Top and bottom horizontal bands (only corner strips need 2D SDF; straight middle is uniform per row)
+    for y in (0..y_mid_start).chain(y_mid_end..height) {
+        let py = (y as f32 + 0.5 - half_h_f).abs() - inner_h;
+        let row_start = y as usize * w_usize;
+        let row = &mut pixels[row_start..row_start + w_usize];
+
+        // Left corner strip
+        for (x, pixel) in row[..x_flat_start as usize].iter_mut().enumerate() {
+            let px = (x as f32 + 0.5 - half_w_f).abs() - inner_w;
+            if let Some(out) = eval_pixel(px, py, *pixel) {
+                *pixel = out;
             }
+        }
 
-            // the distance from the line along the middle of the border, which
-            // is negative inside of the rounded rectangle it makes
-            let px = (x as f32 + 0.5 - width as f32 / 2.0).abs() - (half_width - radius);
-            let py = (y as f32 + 0.5 - height as f32 / 2.0).abs() - (half_height - radius);
-            let distance = px.max(0.0).hypot(py.max(0.0)) + px.max(py).min(0.0) - radius;
-
-            let coverage = (stroke / 2.0 + 0.5 - distance.abs()).clamp(0.0, 1.0);
-            if coverage <= 0.0 {
-                continue;
+        // Straight horizontal center span: px <= 0 and px <= py everywhere here, so distance = py - radius
+        if x_flat_start < x_flat_end {
+            let coverage = (half_stroke - (py - radius).abs()).clamp(0.0, 1.0);
+            if coverage > 0.0 {
+                let span = &mut row[x_flat_start as usize..x_flat_end as usize];
+                if coverage >= 1.0 {
+                    span.fill(solid_pixel);
+                } else {
+                    for pixel in span {
+                        *pixel = blend_pixel(*pixel, coverage, red, green, blue, solid_pixel);
+                    }
+                }
             }
+        }
 
-            // premultiplied, over what is there
-            let below = pixels[(y * width + x) as usize];
-            let keep = 1.0 - coverage;
-            let channel = |shift: u32, colour: f32| {
-                let below = ((below >> shift) & 0xFF) as f32;
-                ((colour * coverage + below * keep).round() as u32).min(255) << shift
-            };
-            let alpha = ((255.0 * coverage + (below >> 24) as f32 * keep).round() as u32).min(255);
+        // Right corner strip
+        for x in x_flat_end..width {
+            let px = (x as f32 + 0.5 - half_w_f).abs() - inner_w;
+            let pixel = &mut row[x as usize];
+            if let Some(out) = eval_pixel(px, py, *pixel) {
+                *pixel = out;
+            }
+        }
+    }
 
-            pixels[(y * width + x) as usize] =
-                (alpha << 24) | channel(16, red) | channel(8, green) | channel(0, blue);
+    // 2. Left and right vertical bands between top & bottom bands (skipping the entire interior!)
+    if y_mid_start < y_mid_end && band > 0 {
+        let right_band_start = (width - band).max(band);
+        // Rows with y in [corner_band, height - corner_band) have py <= 0 and py <= px on the
+        // vertical bands, so coverage depends only on x (precomputed once per column!).
+        let y_vflat_start = corner_band.max(y_mid_start).min(y_mid_end);
+        let y_vflat_end = (height - corner_band).max(y_vflat_start).min(y_mid_end);
+
+        // Corner-adjacent middle rows (if corner_band > band)
+        for y in (y_mid_start..y_vflat_start).chain(y_vflat_end..y_mid_end) {
+            let py = (y as f32 + 0.5 - half_h_f).abs() - inner_h;
+            let row_start = y as usize * w_usize;
+            let row = &mut pixels[row_start..row_start + w_usize];
+            for (x, pixel) in row[..band as usize].iter_mut().enumerate() {
+                let px = (x as f32 + 0.5 - half_w_f).abs() - inner_w;
+                if let Some(out) = eval_pixel(px, py, *pixel) {
+                    *pixel = out;
+                }
+            }
+            for x in right_band_start..width {
+                let px = (x as f32 + 0.5 - half_w_f).abs() - inner_w;
+                let pixel = &mut row[x as usize];
+                if let Some(out) = eval_pixel(px, py, *pixel) {
+                    *pixel = out;
+                }
+            }
+        }
+
+        // Straight vertical spans: precompute coverage once per non-zero column
+        if y_vflat_start < y_vflat_end {
+            let mut active_cols: Vec<(usize, f32)> = Vec::with_capacity((band * 2) as usize);
+            for x in (0..band).chain(right_band_start..width) {
+                let px = (x as f32 + 0.5 - half_w_f).abs() - inner_w;
+                let coverage = (half_stroke - (px - radius).abs()).clamp(0.0, 1.0);
+                if coverage > 0.0 {
+                    active_cols.push((x as usize, coverage));
+                }
+            }
+            if !active_cols.is_empty() {
+                for y in y_vflat_start..y_vflat_end {
+                    let row_start = y as usize * w_usize;
+                    let row = &mut pixels[row_start..row_start + w_usize];
+                    for &(x, coverage) in &active_cols {
+                        if coverage >= 1.0 {
+                            row[x] = solid_pixel;
+                        } else {
+                            row[x] = blend_pixel(row[x], coverage, red, green, blue, solid_pixel);
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -978,5 +1097,74 @@ mod tests {
 
         assert_eq!(bordered.margin, 7);
         assert_eq!((bordered.width, bordered.height), (114, 94));
+    }
+
+    #[test]
+    fn draw_border_matches_naive_reference_for_rounded_and_square() {
+        fn draw_border_naive(
+            pixels: &mut [u32],
+            width: i32,
+            height: i32,
+            look: &BorderLook,
+            margin: i32,
+        ) {
+            let stroke = look.width as f32;
+            let inset = (look.width / 2 - look.offset) as f32;
+            let half_width = width as f32 / 2.0 - inset;
+            let half_height = height as f32 / 2.0 - inset;
+            let radius = if look.rounded {
+                8.0 + stroke / 2.0
+            } else {
+                0.0
+            }
+            .min(half_width)
+            .min(half_height)
+            .max(0.0);
+            let red = (look.colour & 0xFF) as f32;
+            let green = ((look.colour >> 8) & 0xFF) as f32;
+            let blue = ((look.colour >> 16) & 0xFF) as f32;
+            let band = (margin + (stroke as i32) + 2).min(width).min(height);
+            for y in 0..height {
+                for x in 0..width {
+                    if x >= band && x < width - band && y >= band && y < height - band {
+                        continue;
+                    }
+                    let px = (x as f32 + 0.5 - width as f32 / 2.0).abs() - (half_width - radius);
+                    let py = (y as f32 + 0.5 - height as f32 / 2.0).abs() - (half_height - radius);
+                    let distance = px.max(0.0).hypot(py.max(0.0)) + px.max(py).min(0.0) - radius;
+                    let coverage = (stroke / 2.0 + 0.5 - distance.abs()).clamp(0.0, 1.0);
+                    if coverage <= 0.0 {
+                        continue;
+                    }
+                    let below = pixels[(y * width + x) as usize];
+                    let keep = 1.0 - coverage;
+                    let channel = |shift: u32, colour: f32| {
+                        let below = ((below >> shift) & 0xFF) as f32;
+                        ((colour * coverage + below * keep).round() as u32).min(255) << shift
+                    };
+                    let alpha =
+                        ((255.0 * coverage + (below >> 24) as f32 * keep).round() as u32).min(255);
+                    pixels[(y * width + x) as usize] =
+                        (alpha << 24) | channel(16, red) | channel(8, green) | channel(0, blue);
+                }
+            }
+        }
+
+        for rounded in [false, true] {
+            let look = BorderLook {
+                width: 8,
+                offset: -1,
+                rounded,
+                colour: 0x00AA_BBCC,
+            };
+            let margin = look.width + look.offset;
+            for (w, h) in [(160, 120), (31, 29), (400, 240)] {
+                let mut fast = vec![0xFF11_2233u32; (w * h) as usize];
+                let mut naive = fast.clone();
+                draw_border(&mut fast, w, h, &look, margin);
+                draw_border_naive(&mut naive, w, h, &look, margin);
+                assert_eq!(fast, naive, "mismatch for rounded={rounded} {w}x{h}");
+            }
+        }
     }
 }

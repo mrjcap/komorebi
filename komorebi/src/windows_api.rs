@@ -437,34 +437,54 @@ impl WindowsApi {
     }
 
     pub fn load_workspace_information(monitors: &mut Ring<Monitor>) -> eyre::Result<()> {
-        for monitor in monitors.elements_mut() {
-            let monitor_name = monitor.name.clone();
-            if let Some(workspace) = monitor.workspaces_mut().front_mut() {
-                // EnumWindows will enumerate through windows on all monitors
-                Self::enum_windows(
-                    Some(windows_callbacks::enum_window),
-                    workspace.containers_mut() as *mut VecDeque<Container> as isize,
-                )?;
+        if monitors.elements().is_empty() {
+            return Ok(());
+        }
 
-                // Ensure that the resize_dimensions Vec length matches the number of containers for
-                // the potential later calls to workspace.remove_window later in this fn
+        // Enumerate top-level desktop windows once instead of M times, then route each
+        // container directly to its owning monitor by HMONITOR (avoiding M*N QueryDisplayConfig
+        // calls via monitor_name_from_window).
+        let mut all_containers: VecDeque<Container> = VecDeque::new();
+        Self::enum_windows(
+            Some(windows_callbacks::enum_window),
+            &raw mut all_containers as isize,
+        )?;
+
+        let monitor_index_by_hmonitor: std::collections::HashMap<isize, usize> = monitors
+            .elements()
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.id != 0)
+            .map(|(idx, m)| (m.id, idx))
+            .collect();
+
+        for container in all_containers {
+            let Some(hwnd) = container.focused_window().map(|w| w.hwnd) else {
+                continue;
+            };
+            let hmonitor = Self::monitor_from_window(hwnd);
+            let target_idx = if let Some(&idx) = monitor_index_by_hmonitor.get(&hmonitor) {
+                Some(idx)
+            } else if let Ok(name) = Self::monitor_name_from_window(hwnd) {
+                monitors.elements().iter().position(|m| m.name == name)
+            } else {
+                None
+            };
+
+            if let Some(idx) = target_idx
+                && let Some(workspace) = monitors
+                    .elements_mut()
+                    .get_mut(idx)
+                    .and_then(|m| m.workspaces_mut().front_mut())
+            {
+                workspace.containers_mut().push_back(container);
+            }
+        }
+
+        for monitor in monitors.elements_mut() {
+            if let Some(workspace) = monitor.workspaces_mut().front_mut() {
                 let len = workspace.containers().len();
                 workspace.resize_dimensions.resize(len, None);
-
-                // We have to prune each monitor's primary workspace of undesired windows here
-                let mut windows_on_other_monitors = vec![];
-
-                for container in workspace.containers_mut() {
-                    for window in container.windows() {
-                        if Self::monitor_name_from_window(window.hwnd)? != monitor_name {
-                            windows_on_other_monitors.push(window.hwnd);
-                        }
-                    }
-                }
-
-                for hwnd in windows_on_other_monitors {
-                    workspace.remove_window(hwnd)?;
-                }
             }
         }
 
@@ -506,6 +526,31 @@ impl WindowsApi {
         top: bool,
         with_async_window_pos: bool,
     ) -> eyre::Result<()> {
+        let shadow_rect = Self::shadow_rect(HWND(as_ptr!(hwnd))).unwrap_or_default();
+        Self::position_window_with_shadow(hwnd, layout, &shadow_rect, top, with_async_window_pos)
+    }
+
+    /// Like [`Self::position_window`], reusing an already-fetched `window_rect` to avoid a
+    /// duplicate `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)` ALPC round-trip.
+    pub fn position_window_with_rect(
+        hwnd: isize,
+        layout: &Rect,
+        window_rect: &Rect,
+        top: bool,
+        with_async_window_pos: bool,
+    ) -> eyre::Result<()> {
+        let shadow_rect = Self::shadow_rect_with_window_rect(HWND(as_ptr!(hwnd)), window_rect)
+            .unwrap_or_default();
+        Self::position_window_with_shadow(hwnd, layout, &shadow_rect, top, with_async_window_pos)
+    }
+
+    fn position_window_with_shadow(
+        hwnd: isize,
+        layout: &Rect,
+        shadow_rect: &Rect,
+        top: bool,
+        with_async_window_pos: bool,
+    ) -> eyre::Result<()> {
         let hwnd = HWND(as_ptr!(hwnd));
 
         let mut flags = SetWindowPosition::NO_ACTIVATE
@@ -533,7 +578,6 @@ impl WindowsApi {
             flags |= SetWindowPosition::NO_Z_ORDER;
         }
 
-        let shadow_rect = Self::shadow_rect(hwnd).unwrap_or_default();
         let rect = Rect {
             left: layout.left + shadow_rect.left,
             top: layout.top + shadow_rect.top,
@@ -809,7 +853,10 @@ impl WindowsApi {
     /// fill the target area, ignoring shadows.
     fn shadow_rect(hwnd: HWND) -> eyre::Result<Rect> {
         let window_rect = Self::window_rect(hwnd.0 as isize)?;
+        Self::shadow_rect_with_window_rect(hwnd, &window_rect)
+    }
 
+    fn shadow_rect_with_window_rect(hwnd: HWND, window_rect: &Rect) -> eyre::Result<Rect> {
         let mut srect = Default::default();
         unsafe { GetWindowRect(hwnd, &mut srect) }.process()?;
         let shadow_rect = Rect::from(srect);

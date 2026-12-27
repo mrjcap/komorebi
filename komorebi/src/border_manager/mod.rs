@@ -446,6 +446,7 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
     let mut previous_is_paused = false;
     let mut previous_notification: Option<Notification> = None;
     let mut previous_layer = WorkspaceLayer::default();
+    let mut applied_accent_colors: HashMap<isize, u32> = HashMap::new();
 
     'receiver: for notification in receiver {
         let _busy = BorderWorkerBusyGuard::acquire();
@@ -482,6 +483,29 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
 
         match IMPLEMENTATION.load() {
             BorderImplementation::Windows => {
+                if forced_update {
+                    applied_accent_colors.clear();
+                }
+                let mut set_accent_if_changed =
+                    |window: crate::Window, colour: u32, kind_label: &str| {
+                        if applied_accent_colors.get(&window.hwnd) == Some(&colour) {
+                            return;
+                        }
+                        match window.set_accent(colour) {
+                            Ok(()) => {
+                                if applied_accent_colors.len() >= 1024 {
+                                    applied_accent_colors.clear();
+                                }
+                                applied_accent_colors.insert(window.hwnd, colour);
+                            }
+                            Err(error) => {
+                                tracing::debug!(
+                                    "border: failed to set accent for {kind_label} {}: {error}",
+                                    window.hwnd
+                                );
+                            }
+                        }
+                    };
                 'monitors: for (monitor_idx, m) in monitors.elements().iter().enumerate() {
                     // Only operate on the focused workspace of each monitor
                     if let Some(ws) = m.focused_workspace() {
@@ -493,13 +517,11 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
                                 WindowKind::Monocle
                             };
 
-                            if let Some(window) = monocle.focused_window().copied()
-                                && let Err(error) =
-                                    window.set_accent(window_kind_colour(window_kind))
-                            {
-                                tracing::debug!(
-                                    "border: failed to set accent for monocle {}: {error}",
-                                    window.hwnd
+                            if let Some(window) = monocle.focused_window().copied() {
+                                set_accent_if_changed(
+                                    window,
+                                    window_kind_colour(window_kind),
+                                    "monocle",
                                 );
                             }
 
@@ -511,14 +533,11 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
                                         window_kind = WindowKind::Floating;
                                     }
 
-                                    if let Err(error) =
-                                        window.set_accent(window_kind_colour(window_kind))
-                                    {
-                                        tracing::debug!(
-                                            "border: failed to set accent for floating {}: {error}",
-                                            window.hwnd
-                                        );
-                                    }
+                                    set_accent_if_changed(
+                                        *window,
+                                        window_kind_colour(window_kind),
+                                        "floating",
+                                    );
                                 }
                             }
                             continue 'monitors;
@@ -539,13 +558,11 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
                                 WindowKind::Single
                             };
 
-                            if let Some(window) = c.focused_window().copied()
-                                && let Err(error) =
-                                    window.set_accent(window_kind_colour(window_kind))
-                            {
-                                tracing::debug!(
-                                    "border: failed to set accent for container {}: {error}",
-                                    window.hwnd
+                            if let Some(window) = c.focused_window().copied() {
+                                set_accent_if_changed(
+                                    window,
+                                    window_kind_colour(window_kind),
+                                    "container",
                                 );
                             }
                         }
@@ -557,12 +574,11 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
                                 window_kind = WindowKind::Floating;
                             }
 
-                            if let Err(error) = window.set_accent(window_kind_colour(window_kind)) {
-                                tracing::debug!(
-                                    "border: failed to set accent for floating {}: {error}",
-                                    window.hwnd
-                                );
-                            }
+                            set_accent_if_changed(
+                                *window,
+                                window_kind_colour(window_kind),
+                                "floating",
+                            );
                         }
                     }
                 }
@@ -1188,21 +1204,20 @@ pub fn delete_border(tracking_hwnd: isize) {
 
 /// Shows the border around window with `tracking_hwnd` if it exists
 pub fn show_border(tracking_hwnd: isize) {
-    std::thread::spawn(move || {
-        if let Some(border_info) = window_border(tracking_hwnd) {
-            WindowsApi::restore_window(border_info.border_hwnd);
-        }
-    });
+    if !BORDER_ENABLED.load(Ordering::Acquire) {
+        return;
+    }
+    if let Some(border_info) = window_border(tracking_hwnd) {
+        WindowsApi::restore_window(border_info.border_hwnd);
+    }
 }
 
 /// Hides the border around window with `tracking_hwnd` if it exists, unless the border kind is a
 /// `Stack` border.
 pub fn hide_border(tracking_hwnd: isize) {
-    std::thread::spawn(move || {
-        if let Some(border_info) = window_border(tracking_hwnd) {
-            WindowsApi::hide_window(border_info.border_hwnd);
-        }
-    });
+    if let Some(border_info) = window_border(tracking_hwnd) {
+        WindowsApi::hide_window(border_info.border_hwnd);
+    }
 }
 
 #[derive(Debug, Copy, Clone, Display, Serialize, Deserialize, PartialEq)]

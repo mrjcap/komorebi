@@ -402,6 +402,7 @@ impl Workspace {
     }
 
     pub fn hide(&mut self, omit: Option<isize>) {
+        let _cloak_batch = crate::cloaked::CloakRecordBatch::enter();
         for window in self.floating_windows_mut().iter_mut().rev() {
             let mut should_hide = omit.is_none();
 
@@ -556,6 +557,7 @@ impl Workspace {
         hmonitor: isize,
         monitor_wp: &Option<Wallpaper>,
     ) -> eyre::Result<()> {
+        let _cloak_batch = crate::cloaked::CloakRecordBatch::enter();
         if let Some(container) = &self.monocle_container
             && let Some(window) = container.focused_window()
         {
@@ -938,20 +940,23 @@ impl Workspace {
         Ok(())
     }
 
-    pub fn container_idx_from_current_point(&self) -> Option<usize> {
+    pub fn container_idx_from_point(&self, point: (i32, i32)) -> Option<usize> {
         let mut idx = None;
-
-        let point = WindowsApi::cursor_pos().ok()?;
 
         for (i, _container) in self.containers().iter().enumerate() {
             if let Some(rect) = self.latest_layout.get(i)
-                && rect.contains_point((point.x, point.y))
+                && rect.contains_point(point)
             {
                 idx = Option::from(i);
             }
         }
 
         idx
+    }
+
+    pub fn container_idx_from_current_point(&self) -> Option<usize> {
+        let point = WindowsApi::cursor_pos().ok()?;
+        self.container_idx_from_point((point.x, point.y))
     }
 
     pub fn hwnd_from_exe(&self, exe: &str) -> Option<isize> {

@@ -10,18 +10,50 @@ use crate::WindowsApi;
 use crate::com::SetCloak;
 use crate::window::Window;
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use windows::Win32::Foundation::HWND;
+
+thread_local! {
+    static BATCH_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static BATCH_DIRTY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Defers `komorebi.cloaked.json` disk flushes across a multi-window hide/restore batch
+/// (such as a workspace switch) so the record is written at most once on drop.
+pub struct CloakRecordBatch;
+
+impl CloakRecordBatch {
+    #[must_use]
+    pub fn enter() -> Self {
+        BATCH_DEPTH.with(|d| d.set(d.get() + 1));
+        Self
+    }
+}
+
+impl Drop for CloakRecordBatch {
+    fn drop(&mut self) {
+        let should_flush = BATCH_DEPTH.with(|d| {
+            let next = d.get().saturating_sub(1);
+            d.set(next);
+            if next == 0 {
+                BATCH_DIRTY.with(|dirty| dirty.replace(false))
+            } else {
+                false
+            }
+        });
+        if should_flush {
+            let snapshot = crate::HIDDEN_HWNDS.lock().clone();
+            write_record(&snapshot);
+        }
+    }
+}
 
 fn record_path() -> PathBuf {
     DATA_DIR.join("komorebi.cloaked.json")
 }
 
-/// Write down the windows that are cloaked
-///
-/// Unit tests hide windows that are not real, and must not touch the record of a daemon that is
-/// running
-pub fn record(hidden: &[isize]) {
+fn write_record(hidden: &[isize]) {
     if cfg!(test) {
         return;
     }
@@ -41,6 +73,19 @@ pub fn record(hidden: &[isize]) {
     if let Err(error) = result {
         tracing::error!("could not record the cloaked windows: {error}");
     }
+}
+
+/// Write down the windows that are cloaked
+///
+/// Unit tests hide windows that are not real, and must not touch the record of a daemon that is
+/// running
+pub fn record(hidden: &[isize]) {
+    if BATCH_DEPTH.with(|d| d.get() > 0) {
+        BATCH_DIRTY.with(|dirty| dirty.set(true));
+        return;
+    }
+
+    write_record(hidden);
 }
 
 fn parse(contents: &str) -> Vec<isize> {
@@ -98,5 +143,24 @@ mod tests {
     fn only_a_window_that_is_still_cloaked_is_left_behind() {
         let left = still_cloaked(vec![1, 2, 3], |hwnd| hwnd != 2);
         assert_eq!(left, vec![1, 3]);
+    }
+
+    #[test]
+    fn cloak_record_batch_coalesces_nested_records_and_clears_dirty() {
+        {
+            let _outer = CloakRecordBatch::enter();
+            assert_eq!(BATCH_DEPTH.with(Cell::get), 1);
+            assert!(!BATCH_DIRTY.with(Cell::get));
+            {
+                let _inner = CloakRecordBatch::enter();
+                assert_eq!(BATCH_DEPTH.with(Cell::get), 2);
+                record(&[1, 2, 3]);
+                assert!(BATCH_DIRTY.with(Cell::get));
+            }
+            assert_eq!(BATCH_DEPTH.with(Cell::get), 1);
+            assert!(BATCH_DIRTY.with(Cell::get));
+        }
+        assert_eq!(BATCH_DEPTH.with(Cell::get), 0);
+        assert!(!BATCH_DIRTY.with(Cell::get));
     }
 }

@@ -194,7 +194,14 @@ impl WindowManager {
         message: SocketMessage,
         mut reply: impl std::io::Write,
     ) -> eyre::Result<()> {
-        if let Some(virtual_desktop_id) = &self.virtual_desktop_id
+        let is_query = is_query_message(&message);
+        let is_pan_move = matches!(
+            message,
+            SocketMessage::PanGesture(crate::core::PanGesture::Move { .. })
+        );
+
+        if !is_pan_move
+            && let Some(virtual_desktop_id) = &self.virtual_desktop_id
             && let Some(id) = current_virtual_desktop()
             && id != *virtual_desktop_id
         {
@@ -207,7 +214,8 @@ impl WindowManager {
 
         #[allow(clippy::useless_asref)]
         // We don't have From implemented for &mut WindowManager
-        let initial_state = crate::has_filtered_subscribers().then(|| State::from(self.as_ref()));
+        let initial_state = (!is_query && !is_pan_move && crate::has_filtered_subscribers())
+            .then(|| State::from(self.as_ref()));
 
         let mut force_update_borders = false;
         match message {
@@ -2237,6 +2245,19 @@ if (!(Get-Process komorebi-bar -ErrorAction SilentlyContinue))
             SocketMessage::AltFocusHack(_)
             | SocketMessage::IdentifyBorderOverflowApplication(_, _) => {}
         };
+
+        // Read-only queries do not mutate WindowManager state; skip known_hwnds rebuild,
+        // subscriber serialization, and background manager wakeups.
+        if is_query {
+            tracing::trace!("processed read-only query");
+            return Ok(());
+        }
+
+        // High-frequency touchpad pan moves only shift the scrolling strip without altering
+        // window membership or subscriber-visible state.
+        if is_pan_move {
+            return Ok(());
+        }
 
         // Update list of known_hwnds and their monitor/workspace index pair
         self.update_known_hwnds();

@@ -163,6 +163,7 @@ pub struct Komobar {
     pub size_rect: komorebi_client::Rect,
     pub work_area_offset: komorebi_client::Rect,
     applied_theme_on_first_frame: bool,
+    loaded_font_family: Option<String>,
     mouse_follows_focus: bool,
     input_config: InputConfig,
 }
@@ -349,9 +350,12 @@ impl Komobar {
             Ordering::SeqCst,
         );
 
-        if let Some(font_family) = &self.config.font_family {
+        if let Some(font_family) = &self.config.font_family
+            && self.loaded_font_family.as_deref() != Some(font_family.as_str())
+        {
             tracing::info!("attempting to add custom font family: {font_family}");
             Self::add_custom_font(ctx, font_family);
+            self.loaded_font_family = Some(font_family.clone());
         }
 
         // Update the `size_rect` so that the bar position can be changed on the EGUI update
@@ -714,6 +718,7 @@ impl Komobar {
             size_rect: komorebi_client::Rect::default(),
             work_area_offset: komorebi_client::Rect::default(),
             applied_theme_on_first_frame: false,
+            loaded_font_family: None,
             mouse_follows_focus: false,
             input_config: InputConfig {
                 accumulated_scroll_delta: Vec2::new(0.0, 0.0),
@@ -1037,12 +1042,15 @@ impl eframe::App for Komobar {
 
         // Check if egui's Window size is the expected one, if not, update it
         if let Some(current_rect) = ctx.input(|i| i.viewport().outer_rect) {
-            // Get the correct size according to scale factor
+            // Round to nearest physical pixel so fractional DPI scales (150%, 175%, 225%) do
+            // not truncate 50.0 / scale * scale to 49 and loop SetWindowPos on every frame.
             let current_rect = komorebi_client::Rect {
-                left: (current_rect.min.x * self.scale_factor) as i32,
-                top: (current_rect.min.y * self.scale_factor) as i32,
-                right: ((current_rect.max.x - current_rect.min.x) * self.scale_factor) as i32,
-                bottom: ((current_rect.max.y - current_rect.min.y) * self.scale_factor) as i32,
+                left: (current_rect.min.x * self.scale_factor).round() as i32,
+                top: (current_rect.min.y * self.scale_factor).round() as i32,
+                right: ((current_rect.max.x - current_rect.min.x) * self.scale_factor).round()
+                    as i32,
+                bottom: ((current_rect.max.y - current_rect.min.y) * self.scale_factor).round()
+                    as i32,
             };
 
             if self.size_rect != current_rect {
