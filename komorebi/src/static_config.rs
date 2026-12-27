@@ -2073,7 +2073,9 @@ mod tests {
     #[test]
     fn populate_rules_deduplicates_across_reloads() {
         use super::populate_rules;
-        use crate::{ApplicationIdentifier, IdWithIdentifier, MatchingRule};
+        use crate::ApplicationIdentifier;
+        use crate::IdWithIdentifier;
+        use crate::MatchingRule;
         use std::collections::HashMap;
 
         let base_rules: Vec<MatchingRule> = (0..427)
